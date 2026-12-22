@@ -118,6 +118,10 @@ function build() {
     compile();
     if (options.has("--test")) {
       cargo("test", "--locked", "--release", "-p", "cua-driver-core", "--lib", "batch_tools", "--", "--test-threads=1");
+      cargo("test", "--locked", "--release", "-p", "cua-driver-core", "--lib", "foreground_lock", "--", "--test-threads=1");
+      cargo("test", "--locked", "--release", "-p", "cua-driver-core", "--lib", "tool_profile", "--", "--test-threads=1");
+      cargo("test", "--locked", "--release", "-p", "cua-driver-core", "--lib", "coordinate_grid_overlay", "--", "--test-threads=1");
+      cargo("test", "--locked", "--release", "-p", "platform-windows", "--lib", "uia_breaker", "--", "--test-threads=1");
       cargo("test", "--locked", "--release", "-p", "platform-windows", "--lib", "display_only_tests", "--", "--test-threads=1");
     }
     publish(path.join(output, "cua-driver.exe"), true);

@@ -1,17 +1,95 @@
 diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools.rs
-index 31e556c..497ef06 100644
+index 31e556c..8b85091 100644
 --- a/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools.rs
 +++ b/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools.rs
-@@ -865,6 +865,8 @@ async fn run_step(
+@@ -271,6 +271,12 @@ impl Tool for RunStepsTool {
+                         "type": "boolean",
+                         "description": "When a step is refused because its target ignores background input (Electron, LibreOffice and other toolkits), retry it once with delivery_mode:\"foreground\": the window is activated and the pointer may move. Default false."
+                     },
++                    "foreground_lock_timeout_ms": {
++                        "type": "integer",
++                        "minimum": 200,
++                        "maximum": 60000,
++                        "description": "Max wait in milliseconds when queuing for the shared Windows foreground input lock. Default 15000."
++                    },
+                     "observe": {
+                         "type": "object",
+                         "description": "Optional end-of-batch observation: arguments for ONE get_window_state call. `pid` and `window_id` default to those of the last step that names both. Defaults to since=\"latest\" (only what changed since your last read of that window with the same query/max_elements/max_depth; a full read when there is none), include_screenshot=false and max_elements=250; pass include_screenshot=true to see the window, or since=null for a full read. Omit to read nothing. {} observes the last window."
+@@ -345,6 +351,10 @@ struct Plan {
+     default_window: WindowSpec,
+     /// Retry a step refused for background delivery once in the foreground.
+     foreground_fallback: bool,
++    /// 该批处理是否需要以原子事务方式持有前台输入排队锁。
++    needs_foreground_lock: bool,
++    /// 获取前台输入排队锁的最大等待时长。
++    fg_lock_timeout: Duration,
+     session: Option<String>,
+ }
+ 
+@@ -609,6 +619,13 @@ impl Plan {
+             crate::tool::normalize_argument_aliases(tool, args)
+                 .map_err(|message| PlanError::batch(format!("{tool}: {message}")))?;
+         }
++        let fg_lock_timeout = crate::foreground_lock::resolve_timeout(args);
++        let needs_foreground_lock = default_delivery.as_deref() == Some("foreground")
++            || steps.iter().any(|step| {
++                step.action.as_ref().is_some_and(|action| {
++                    crate::foreground_lock::is_explicit_foreground_call(&action.args)
++                })
++            });
+         Ok(Self {
+             steps,
+             delay: Duration::from_millis(delay_ms),
+@@ -616,11 +633,39 @@ impl Plan {
+             tail_reads,
+             default_window,
+             foreground_fallback,
++            needs_foreground_lock,
++            fg_lock_timeout,
+             session,
+         })
+     }
+ 
+     async fn run(self, registry: &ToolRegistry) -> ToolResult {
++        // 若批处理包含前台动作，先为整段批处理获取短事务排队锁，防止多 session 交叉抢焦点。
++        let fg_lease = if self.needs_foreground_lock {
++            let label = self.session.as_deref().unwrap_or("default");
++            match crate::foreground_lock::ForegroundCoordinator::global()
++                .acquire(label, true, self.fg_lock_timeout)
++                .await
++            {
++                Ok(lease) => Some(lease),
++                Err(refusal) => return refusal,
++            }
++        } else {
++            None
++        };
++        let fg_meta = fg_lease.as_ref().map(|lease| lease.meta().clone());
++        let mut result = match &fg_lease {
++            Some(lease) => lease.scope(self.run_inner(registry)).await,
++            None => self.run_inner(registry).await,
++        };
++        drop(fg_lease);
++        if let Some(meta) = &fg_meta {
++            crate::foreground_lock::attach_meta_to_result(&mut result, meta);
++        }
++        result
++    }
++
++    async fn run_inner(self, registry: &ToolRegistry) -> ToolResult {
+         let total = self.steps.len();
+         let started = Instant::now();
+         let mut locator = Locator::new(
+@@ -865,6 +910,8 @@ async fn run_step(
          };
      }
-
+ 
 +    // 同一步的等待与定位之间没有输入，命中时可省去一次原生控件树遍历。
 +    let mut ready = None;
      if let Some(check) = &step.wait_for {
          match locator.check(check, context).await {
              Ok(checked) => {
-@@ -883,6 +885,7 @@ async fn run_step(
+@@ -883,6 +930,7 @@ async fn run_step(
                      checked.waited.as_millis(),
                      check.describe()
                  ));
@@ -19,7 +97,7 @@ index 31e556c..497ef06 100644
              }
              Err(miss) => {
                  if let Some(window) = &miss.window {
-@@ -921,7 +924,14 @@ async fn run_step(
+@@ -921,7 +969,14 @@ async fn run_step(
                  action: Some(tool),
                  ..element
              };
@@ -35,6 +113,54 @@ index 31e556c..497ef06 100644
                  Ok(found) => {
                      let object = args.as_object_mut().expect("object");
                      object.insert("pid".into(), json!(found.window.pid));
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/flow_tests.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/flow_tests.rs
+index a7ca6fc..fc99fcf 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/flow_tests.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/flow_tests.rs
+@@ -238,6 +238,43 @@ fn text(result: &ToolResult) -> String {
+         .join("\n")
+ }
+ 
++/// 每次输入后必须重新读取；同一步在精确窗口等待成功后则只读一次。
++#[tokio::test]
++async fn fast_wait_and_action_share_only_the_current_window_read() {
++    let harness = Harness::new();
++    let result = harness
++        .run(json!({
++            "pid": 42, "window_id": 7,
++            "steps": [
++                {"wait_for": {"name":"Email"}, "set_value":{"name":"Email", "value":"Ada"}},
++                {"wait_for": {"name":"Email","value":"Ada"}, "click":{"name":"Next"}},
++                {"wait_for": {"name":"Back"}, "click":{"name":"Back"}}
++            ]
++        }))
++        .await;
++    assert_ne!(result.is_error, Some(true), "{}", text(&result));
++    let reads = harness.calls("get_window_state");
++    assert_eq!(reads.len(), 3);
++    assert!(reads.iter().all(|args| args["include_screenshot"] == false));
++    assert!(harness.ui.lock().unwrap().dialog_open);
++}
++
++/// 等待目标和动作窗口不同时，即使标签相同也不能拿错令牌。
++#[tokio::test]
++async fn fast_wait_never_reuses_a_different_window() {
++    let harness = Harness::new();
++    let result = harness
++        .run(json!({"steps":[{
++            "wait_for":{"pid":42, "window_id":7, "name":"Email"},
++            "click":{"pid":42, "window_id":8, "name":"Email"}, "timeout_ms":0
++        }]}))
++        .await;
++    let report = result.structured_content.unwrap();
++    assert_eq!(report["steps"][0]["code"], "not_found");
++    assert_eq!(harness.calls("get_window_state").len(), 2);
++    assert!(harness.calls("click").is_empty());
++}
++
+ #[tokio::test]
+ async fn one_batch_crosses_screens_by_name() {
+     let harness = Harness::new();
 diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/locate.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/locate.rs
 index 518e886..616cf23 100644
 --- a/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/locate.rs
@@ -60,7 +186,7 @@ index 518e886..616cf23 100644
  const MAX_WINDOWS_SEARCHED: usize = 4;
 @@ -375,6 +387,7 @@ impl Window {
  }
-
+ 
  /// One accessibility read of a window.
 +#[derive(Debug)]
  pub(crate) struct Read {
@@ -68,7 +194,7 @@ index 518e886..616cf23 100644
      pub elements: Vec<Value>,
 @@ -437,11 +450,26 @@ impl Miss {
  }
-
+ 
  /// Outcome of a satisfied check.
 -#[derive(Clone, Debug)]
 +#[derive(Debug)]
@@ -92,7 +218,7 @@ index 518e886..616cf23 100644
 +            .filter(|found| found.token().is_some())
 +    }
  }
-
+ 
  /// Window and element lookup through the registry.
 @@ -712,7 +740,7 @@ impl<'a> Locator<'a> {
                      .await;
@@ -194,7 +320,7 @@ index 518e886..616cf23 100644
 @@ -1575,6 +1607,14 @@ fn role_matches(wanted: &str, actual: &str) -> bool {
  mod tests {
      use super::*;
-
+ 
 +    /// 快速首轮不替代超时预算，长等待退回普通轮询。
 +    #[test]
 +    fn fast_poll_backs_off_to_the_original_interval() {
@@ -206,54 +332,1682 @@ index 518e886..616cf23 100644
      fn read(elements: Vec<Value>, markdown: &str) -> Read {
          Read {
              window: Window {
-diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/flow_tests.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/flow_tests.rs
-index a7ca6fc..fc99fcf 100644
---- a/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/flow_tests.rs
-+++ b/libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools/flow_tests.rs
-@@ -238,6 +238,43 @@ fn text(result: &ToolResult) -> String {
-         .join("\n")
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/cursor_events.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/cursor_events.rs
+index be9e1de..61be7d4 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/cursor_events.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/cursor_events.rs
+@@ -205,6 +205,10 @@ pub fn end_tool(active: Option<(String, CursorAction)>) {
+     });
  }
-
-+/// 每次输入后必须重新读取；同一步在精确窗口等待成功后则只读一次。
-+#[tokio::test]
-+async fn fast_wait_and_action_share_only_the_current_window_read() {
-+    let harness = Harness::new();
-+    let result = harness
-+        .run(json!({
-+            "pid": 42, "window_id": 7,
-+            "steps": [
-+                {"wait_for": {"name":"Email"}, "set_value":{"name":"Email", "value":"Ada"}},
-+                {"wait_for": {"name":"Email","value":"Ada"}, "click":{"name":"Next"}},
-+                {"wait_for": {"name":"Back"}, "click":{"name":"Back"}}
-+            ]
-+        }))
-+        .await;
-+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
-+    let reads = harness.calls("get_window_state");
-+    assert_eq!(reads.len(), 3);
-+    assert!(reads.iter().all(|args| args["include_screenshot"] == false));
-+    assert!(harness.ui.lock().unwrap().dialog_open);
+ 
++pub(crate) fn emit_session_label(event: CursorEvent) {
++    emit(event);
 +}
 +
-+/// 等待目标和动作窗口不同时，即使标签相同也不能拿错令牌。
-+#[tokio::test]
-+async fn fast_wait_never_reuses_a_different_window() {
-+    let harness = Harness::new();
-+    let result = harness
-+        .run(json!({"steps":[{
-+            "wait_for":{"pid":42, "window_id":7, "name":"Email"},
-+            "click":{"pid":42, "window_id":8, "name":"Email"}, "timeout_ms":0
-+        }]}))
-+        .await;
-+    let report = result.structured_content.unwrap();
-+    assert_eq!(report["steps"][0]["code"], "not_found");
-+    assert_eq!(harness.calls("get_window_state").len(), 2);
-+    assert!(harness.calls("click").is_empty());
+ fn emit(event: CursorEvent) {
+     let sink = sink_slot()
+         .read()
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/foreground_lock.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/foreground_lock.rs
+new file mode 100644
+index 0000000..2a5e12c
+--- /dev/null
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/foreground_lock.rs
+@@ -0,0 +1,457 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 Cua AI, Inc.
++
++//! 前台输入排队租约锁模块（Foreground Lock Coordinator）
++//!
++//! Windows 全局只有一套物理鼠标与前台窗口焦点。
++//! - 后台模式（`delivery_mode: "background"`）且目标窗口明确时，不同 session
++//!   可以直接并行操作各自窗口，完全不经过本锁。
++//! - 必须走前台模式（`delivery_mode: "foreground"` / `SendInput`）的单次动作或
++//!   整段 `run_steps` 批处理，通过本协调器按 FIFO 严格排队获取短事务租约锁，
++//!   避免多 Agent 并发抢焦点、乱拖拽与串字；并在虚拟光标和返回结果中透出持锁与等待状态。
++
++use std::collections::VecDeque;
++use std::sync::{Arc, Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++use serde_json::{json, Value};
++use tokio::sync::Notify;
++
++use crate::cursor_events::{emit_session_label, CursorEvent};
++use crate::protocol::ToolResult;
++
++/// 默认前台排队等待超时（毫秒），可通过环境变量 `CUA_DRIVER_FG_LOCK_TIMEOUT_MS` 调整。
++pub const DEFAULT_FG_LOCK_TIMEOUT_MS: u64 = 15_000;
++
++/// 允许调用方设置的最小/最大前台排队等待超时（毫秒）。
++pub const MIN_FG_LOCK_TIMEOUT_MS: u64 = 200;
++pub const MAX_FG_LOCK_TIMEOUT_MS: u64 = 60_000;
++
++tokio::task_local! {
++    /// 当前异步任务已持有的前台事务锁信息，用于 `run_steps` 内部子步骤重入时免死锁复用。
++    static ACTIVE_FG_TXN: ActiveTxnInfo;
 +}
 +
- #[tokio::test]
- async fn one_batch_crosses_screens_by_name() {
-     let harness = Harness::new();
++/// 任务级重入上下文，记录外层事务所属的 session 与锁序号。
++#[derive(Clone, Debug)]
++struct ActiveTxnInfo {
++    session: String,
++    token: u64,
++}
++
++/// 返回给 MCP 工具结果的前台排队元数据，方便 Agent 观察排队情况。
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct ForegroundLockMeta {
++    /// 获取到锁的 session 标签
++    pub session: String,
++    /// 本次排队等待耗时（毫秒）；0 表示立即获得锁
++    pub waited_ms: u64,
++    /// 是否以批处理事务模式持有（true 表示整段 `run_steps` 原子加锁）
++    pub transaction: bool,
++    /// 是否复用了外层事务已持有的锁（重入）
++    pub reentrant: bool,
++    /// 等待期间曾占用前台锁的前一位 session（若有）
++    pub previous_holder: Option<String>,
++}
++
++impl ForegroundLockMeta {
++    /// 转换为标准 JSON 对象，挂载到 `structuredContent.foreground_lock`。
++    pub fn to_json(&self) -> Value {
++        let mut obj = json!({
++            "session": self.session,
++            "waited_ms": self.waited_ms,
++            "transaction": self.transaction,
++            "reentrant": self.reentrant,
++            "status": if self.waited_ms > 0 { "queued_then_acquired" } else { "acquired" },
++        });
++        if let Some(prev) = &self.previous_holder {
++            obj["previous_holder"] = json!(prev);
++        }
++        obj
++    }
++}
++
++/// 当前正在等待锁的队列条目。
++struct Waiter {
++    id: u64,
++    notify: Arc<Notify>,
++}
++
++/// 协调器内部可变状态，由极短临界区的标准 Mutex 保护。
++struct CoordinatorState {
++    next_id: u64,
++    holder_token: Option<u64>,
++    holder_session: Option<String>,
++    waiters: VecDeque<Waiter>,
++}
++
++impl CoordinatorState {
++    fn new() -> Self {
++        Self {
++            next_id: 1,
++            holder_token: None,
++            holder_session: None,
++            waiters: VecDeque::new(),
++        }
++    }
++}
++
++/// 进程级前台排队租约协调器。
++pub struct ForegroundCoordinator {
++    state: Mutex<CoordinatorState>,
++}
++
++impl ForegroundCoordinator {
++    /// 创建独立协调器实例（单测可独立构造，生产环境使用全局单例）。
++    pub fn new() -> Self {
++        Self {
++            state: Mutex::new(CoordinatorState::new()),
++        }
++    }
++
++    /// 获取进程级全局前台排队协调器。
++    pub fn global() -> &'static Self {
++        static GLOBAL: OnceLock<ForegroundCoordinator> = OnceLock::new();
++        GLOBAL.get_or_init(ForegroundCoordinator::new)
++    }
++
++    /// 尝试按 FIFO 顺序获取前台租约锁；若当前异步任务已持有外层事务锁则直接重入。
++    pub async fn acquire(
++        &'static self,
++        session: &str,
++        transaction: bool,
++        timeout: Duration,
++    ) -> Result<ForegroundLease, ToolResult> {
++        let session_label = normalize_session(session);
++        // 检查是否已在当前异步任务的批处理事务作用域内（同一任务内嵌步骤直接重入复用，避免自锁）
++        if let Ok(active) = ACTIVE_FG_TXN.try_with(Clone::clone) {
++            return Ok(ForegroundLease {
++                coordinator: None,
++                token: active.token,
++                restore_label: None,
++                meta: ForegroundLockMeta {
++                    session: active.session,
++                    waited_ms: 0,
++                    transaction,
++                    reentrant: true,
++                    previous_holder: None,
++                },
++            });
++        }
++
++        let started = Instant::now();
++        let (my_id, my_notify, previous_holder) = {
++            let mut state = self
++                .state
++                .lock()
++                .unwrap_or_else(|poisoned| poisoned.into_inner());
++            let id = state.next_id;
++            state.next_id = state.next_id.wrapping_add(1).max(1);
++            if state.holder_token.is_none() && state.waiters.is_empty() {
++                state.holder_token = Some(id);
++                state.holder_session = Some(session_label.clone());
++                drop(state);
++                emit_lock_badge(&session_label, Some("fg_lock"));
++                return Ok(ForegroundLease {
++                    coordinator: Some(self),
++                    token: id,
++                    restore_label: Some(session_label.clone()),
++                    meta: ForegroundLockMeta {
++                        session: session_label,
++                        waited_ms: 0,
++                        transaction,
++                        reentrant: false,
++                        previous_holder: None,
++                    },
++                });
++            }
++            let prev = state.holder_session.clone();
++            let notify = Arc::new(Notify::new());
++            state.waiters.push_back(Waiter {
++                id,
++                notify: Arc::clone(&notify),
++            });
++            (id, notify, prev)
++        };
++
++        // 在虚拟光标徽章上标出排队等待状态，让用户直观看到多光标协作进度
++        let wait_tag = match &previous_holder {
++            Some(holder) => format!("waiting_fg:{holder}"),
++            None => "waiting_fg".to_owned(),
++        };
++        emit_lock_badge(&session_label, Some(&wait_tag));
++
++        let deadline = tokio::time::Instant::now() + timeout;
++        loop {
++            let notified = my_notify.notified();
++            // 再次检查是否轮到自己（避免唤醒丢失）
++            {
++                let mut state = self
++                    .state
++                    .lock()
++                    .unwrap_or_else(|poisoned| poisoned.into_inner());
++                let is_front = state.waiters.front().is_some_and(|w| w.id == my_id);
++                if state.holder_token.is_none() && is_front {
++                    state.waiters.pop_front();
++                    state.holder_token = Some(my_id);
++                    state.holder_session = Some(session_label.clone());
++                    let waited_ms = started.elapsed().as_millis() as u64;
++                    drop(state);
++                    emit_lock_badge(&session_label, Some("fg_lock"));
++                    return Ok(ForegroundLease {
++                        coordinator: Some(self),
++                        token: my_id,
++                        restore_label: Some(session_label.clone()),
++                        meta: ForegroundLockMeta {
++                            session: session_label,
++                            waited_ms,
++                            transaction,
++                            reentrant: false,
++                            previous_holder,
++                        },
++                    });
++                }
++            }
++
++            if tokio::time::timeout_at(deadline, notified).await.is_err() {
++                // 等待超时：从队列中清理自身，并在需要时唤醒下一个等待者
++                let current_holder = {
++                    let mut state = self
++                        .state
++                        .lock()
++                        .unwrap_or_else(|poisoned| poisoned.into_inner());
++                    state.waiters.retain(|w| w.id != my_id);
++                    if state.holder_token.is_none() {
++                        if let Some(next) = state.waiters.front() {
++                            next.notify.notify_one();
++                        }
++                    }
++                    state.holder_session.clone()
++                };
++                emit_lock_badge(&session_label, None);
++                let waited_ms = started.elapsed().as_millis() as u64;
++                let holder_desc = current_holder.as_deref().unwrap_or("unknown");
++                let message = format!(
++                    "Foreground input lock timed out after {waited_ms} ms for session \
++                     '{session_label}' (currently held by '{holder_desc}'). Retry later or \
++                     switch to delivery_mode:\"background\"."
++                );
++                return Err(ToolResult::error(message.clone()).with_structured(json!({
++                    "status": "refused",
++                    "code": "foreground_lock_timeout",
++                    "effect": "refused",
++                    "foreground_lock": {
++                        "session": session_label,
++                        "holder": holder_desc,
++                        "waited_ms": waited_ms,
++                        "timeout_ms": timeout.as_millis() as u64,
++                        "status": "timeout",
++                    },
++                    "refusal": {
++                        "code": "foreground_lock_timeout",
++                        "message": message,
++                    }
++                })));
++            }
++        }
++    }
++
++    /// 释放指定 token 持有的前台锁，并唤醒队列头部的下一个等待者。
++    fn release(&self, token: u64) {
++        let next = {
++            let mut state = self
++                .state
++                .lock()
++                .unwrap_or_else(|poisoned| poisoned.into_inner());
++            if state.holder_token != Some(token) {
++                return;
++            }
++            state.holder_token = None;
++            state.holder_session = None;
++            state.waiters.front().map(|w| Arc::clone(&w.notify))
++        };
++        if let Some(notify) = next {
++            notify.notify_one();
++        }
++    }
++}
++
++/// 前台排队租约守卫：RAII 自动释放锁并恢复虚拟光标标签。
++pub struct ForegroundLease {
++    coordinator: Option<&'static ForegroundCoordinator>,
++    token: u64,
++    restore_label: Option<String>,
++    meta: ForegroundLockMeta,
++}
++
++impl ForegroundLease {
++    /// 获取本次加锁的观测元数据。
++    pub fn meta(&self) -> &ForegroundLockMeta {
++        &self.meta
++    }
++
++    /// 在当前租约作用域内执行异步逻辑，允许同 session 的嵌套调用重入而不死锁。
++    pub async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
++        let info = ActiveTxnInfo {
++            session: self.meta.session.clone(),
++            token: self.token,
++        };
++        ACTIVE_FG_TXN.scope(info, future).await
++    }
++}
++
++impl Drop for ForegroundLease {
++    fn drop(&mut self) {
++        if let Some(coord) = self.coordinator.take() {
++            coord.release(self.token);
++        }
++        if let Some(label) = self.restore_label.take() {
++            emit_lock_badge(&label, None);
++        }
++    }
++}
++
++/// 标准化 session 名称，空值回退为 `"default"`。
++fn normalize_session(raw: &str) -> String {
++    let trimmed = raw.trim();
++    if trimmed.is_empty() {
++        "default".to_owned()
++    } else {
++        trimmed.to_owned()
++    }
++}
++
++/// 通过现有光标事件总线更新会话标签，展示持锁或等待状态。
++fn emit_lock_badge(session: &str, suffix: Option<&str>) {
++    if session == "default" {
++        return;
++    }
++    let label = match suffix {
++        Some(tag) => format!("{session} [{tag}]"),
++        None => session.to_owned(),
++    };
++    emit_session_label(CursorEvent::SetSessionLabel {
++        session: session.to_owned(),
++        label,
++    });
++}
++
++/// 从工具参数或环境变量解析前台锁等待超时时间。
++pub fn resolve_timeout(args: &Value) -> Duration {
++    let from_arg = args.get("foreground_lock_timeout_ms").and_then(Value::as_u64);
++    let from_env = std::env::var("CUA_DRIVER_FG_LOCK_TIMEOUT_MS")
++        .ok()
++        .and_then(|v| v.trim().parse::<u64>().ok());
++    let ms = from_arg
++        .or(from_env)
++        .unwrap_or(DEFAULT_FG_LOCK_TIMEOUT_MS)
++        .clamp(MIN_FG_LOCK_TIMEOUT_MS, MAX_FG_LOCK_TIMEOUT_MS);
++    Duration::from_millis(ms)
++}
++
++/// 从工具参数中提取对外展示的 session 名称。
++pub fn extract_session_label(args: &Value) -> String {
++    args.get("_public_session_label")
++        .or_else(|| args.get("session"))
++        .or_else(|| args.get("_session_id"))
++        .and_then(Value::as_str)
++        .map(normalize_session)
++        .unwrap_or_else(|| "default".to_owned())
++}
++
++/// 判断单次工具调用是否显式请求了前台 `SendInput` 路径。
++pub fn is_explicit_foreground_call(args: &Value) -> bool {
++    args.get("delivery_mode").and_then(Value::as_str) == Some("foreground")
++        || args.get("dispatch").and_then(Value::as_str) == Some("foreground")
++}
++
++/// 将前台锁元数据附加到 `ToolResult.structured_content` 中，方便调用方追踪排队状态。
++pub fn attach_meta_to_result(result: &mut ToolResult, meta: &ForegroundLockMeta) {
++    let payload = meta.to_json();
++    match result.structured_content.as_mut() {
++        Some(Value::Object(map)) => {
++            map.insert("foreground_lock".to_owned(), payload);
++        }
++        None => {
++            result.structured_content = Some(json!({ "foreground_lock": payload }));
++        }
++        _ => {}
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// 验证双 session 并发抢前台锁时严格排队、不互相打断且记录等待与前任持锁者。
++    #[tokio::test]
++    async fn concurrent_sessions_queue_without_preempting_each_other() {
++        let coord: &'static ForegroundCoordinator = Box::leak(Box::new(ForegroundCoordinator::new()));
++        let lease_a = coord
++            .acquire("session-a", true, Duration::from_secs(2))
++            .await
++            .expect("session-a 应立即拿到锁");
++        assert_eq!(lease_a.meta().waited_ms, 0);
++        assert!(lease_a.meta().transaction);
++
++        let task_b = tokio::spawn(async move {
++            coord
++                .acquire("session-b", false, Duration::from_secs(2))
++                .await
++        });
++
++        // 持锁 80ms，确认 session-b 不会提前抢走锁
++        tokio::time::sleep(Duration::from_millis(80)).await;
++        assert!(!task_b.is_finished(), "持锁期间 session-b 不应抢占成功");
++        drop(lease_a);
++
++        let lease_b = task_b
++            .await
++            .expect("task_b 正常完成")
++            .expect("session-b 应在释放后拿到锁");
++        assert!(lease_b.meta().waited_ms >= 50);
++        assert_eq!(
++            lease_b.meta().previous_holder.as_deref(),
++            Some("session-a")
++        );
++    }
++
++    /// 验证外层批处理事务持有锁时，同 session 内层步骤重入不会死锁。
++    #[tokio::test]
++    async fn same_session_reenters_transaction_lock_without_deadlock() {
++        let coord: &'static ForegroundCoordinator = Box::leak(Box::new(ForegroundCoordinator::new()));
++        let outer = coord
++            .acquire("batch-s1", true, Duration::from_secs(1))
++            .await
++            .unwrap();
++        let inner = outer
++            .scope(async {
++                coord
++                    .acquire("batch-s1", false, Duration::from_millis(200))
++                    .await
++                    .unwrap()
++            })
++            .await;
++        assert!(inner.meta().reentrant);
++        assert_eq!(inner.meta().waited_ms, 0);
++    }
++
++    /// 验证超时等待会返回结构化 `foreground_lock_timeout` 拒绝，而不是永久挂死。
++    #[tokio::test]
++    async fn waiting_session_times_out_cleanly() {
++        let coord: &'static ForegroundCoordinator = Box::leak(Box::new(ForegroundCoordinator::new()));
++        let _holder = coord
++            .acquire("busy-session", true, Duration::from_secs(1))
++            .await
++            .unwrap();
++        let err = coord
++            .acquire("waiter-session", false, Duration::from_millis(80))
++            .await
++            .err()
++            .expect("超时应返回错误");
++        assert_eq!(err.is_error, Some(true));
++        let structured = err.structured_content.unwrap();
++        assert_eq!(structured["code"], "foreground_lock_timeout");
++        assert_eq!(structured["foreground_lock"]["holder"], "busy-session");
++    }
++}
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/image_utils.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/image_utils.rs
+index 5064c8c..80e6f69 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/image_utils.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/image_utils.rs
+@@ -716,4 +716,145 @@ mod tests {
+         decoder.read_image(&mut decoded).unwrap();
+         assert_eq!(decoded, vec![30u8, 20, 10, 40]); // RGBA: R=30, G=20, B=10, A=40
+     }
++
++    /// 验证坐标网格截图保持原尺寸，并在网格线与标尺位置准确落墨。
++    #[test]
++    fn coordinate_grid_overlay_preserves_dimensions_and_draws_lines() {
++        let rgba = vec![240u8; 240 * 160 * 4];
++        let png = encode_rgba_to_png(&rgba, 240, 160).unwrap();
++        let gridded = overlay_coordinate_grid_png(&png, 100).unwrap();
++        let (w, h) = png_dimensions(&gridded).unwrap();
++        assert_eq!((w, h), (240, 160));
++        assert_ne!(gridded, png, "绘制网格后像素内容应发生变化");
++
++        let img = image::load_from_memory(&gridded).unwrap().to_rgba8();
++        // x=100 处竖线像素应被半透明红线染色（不再是纯灰白 240,240,240）
++        let line_px = img.get_pixel(100, 50);
++        assert!(line_px[0] > line_px[1], "x=100 竖网格线应偏红: {line_px:?}");
++        // 非网格处像素保持原色
++        let plain_px = img.get_pixel(50, 50);
++        assert_eq!(plain_px.0, [240, 240, 240, 240]);
++    }
++}
++
++/// 5x7 数字点阵字模（0-9），用于在不依赖系统字体文件的条件下绘制清晰坐标刻度。
++const DIGIT_5X7: [[u8; 7]; 10] = [
++    [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110], // 0
++    [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110], // 1
++    [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111], // 2
++    [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110], // 3
++    [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010], // 4
++    [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110], // 5
++    [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110], // 6
++    [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000], // 7
++    [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110], // 8
++    [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b11100], // 9
++];
++
++/// 按 alpha 混合将前景 RGB 叠加到目标像素上。
++fn blend_pixel(img: &mut image::RgbaImage, x: u32, y: u32, fg: [u8; 3], alpha: f32) {
++    if x >= img.width() || y >= img.height() {
++        return;
++    }
++    let px = img.get_pixel_mut(x, y);
++    let inv = 1.0 - alpha;
++    px[0] = (f32::from(fg[0]) * alpha + f32::from(px[0]) * inv).round() as u8;
++    px[1] = (f32::from(fg[1]) * alpha + f32::from(px[1]) * inv).round() as u8;
++    px[2] = (f32::from(fg[2]) * alpha + f32::from(px[2]) * inv).round() as u8;
++    px[3] = 255;
++}
++
++/// 在图像指定位置绘制带半透明深色底框的白色数字标尺，确保浅色/深色界面均清晰可读。
++fn draw_coordinate_label(img: &mut image::RgbaImage, x0: u32, y0: u32, value: u32) {
++    let text = value.to_string();
++    let char_w = 6u32; // 5 像素字宽 + 1 像素间距
++    let box_w = text.len() as u32 * char_w + 3;
++    let box_h = 11u32;
++    let max_x = img.width().saturating_sub(box_w);
++    let max_y = img.height().saturating_sub(box_h);
++    let bx = x0.min(max_x);
++    let by = y0.min(max_y);
++
++    for dy in 0..box_h {
++        for dx in 0..box_w {
++            blend_pixel(img, bx + dx, by + dy, [18, 22, 28], 0.78);
++        }
++    }
++
++    for (idx, ch) in text.bytes().enumerate() {
++        if !ch.is_ascii_digit() {
++            continue;
++        }
++        let glyph = &DIGIT_5X7[(ch - b'0') as usize];
++        let gx = bx + 2 + idx as u32 * char_w;
++        let gy = by + 2;
++        for (row, bits) in glyph.iter().enumerate() {
++            for col in 0..5u32 {
++                if (bits >> (4 - col)) & 1 == 1 {
++                    blend_pixel(img, gx + col, gy + row as u32, [255, 255, 255], 1.0);
++                }
++            }
++        }
++    }
++}
++
++/// 在已缩放完毕的 PNG 截图上叠加轻量坐标刻度网格，标尺数值与 `click`/`drag` 像素坐标系 1:1 严格一致。
++///
++/// - `grid_step`: 网格间距（像素），自动限制在 `25..=500` 之间，默认建议 100。
++pub fn overlay_coordinate_grid_png(png_bytes: &[u8], grid_step: u32) -> Result<Vec<u8>> {
++    let step = grid_step.clamp(25, 500);
++    let mut img = image::load_from_memory(png_bytes)?.to_rgba8();
++    let (w, h) = img.dimensions();
++    if w == 0 || h == 0 {
++        return Ok(png_bytes.to_vec());
++    }
++
++    let major = step * 2;
++    // 1. 绘制竖向网格线与顶部 X 坐标标尺
++    let mut x = step;
++    while x < w {
++        let is_major = x % major == 0;
++        let color = if is_major { [220, 48, 48] } else { [225, 80, 60] };
++        let alpha = if is_major { 0.55 } else { 0.32 };
++        for y in 0..h {
++            blend_pixel(&mut img, x, y, color, alpha);
++        }
++        draw_coordinate_label(&mut img, x.saturating_add(2), 2, x);
++        x = x.saturating_add(step);
++    }
++
++    // 2. 绘制横向网格线与左侧 Y 坐标标尺
++    let mut y = step;
++    while y < h {
++        let is_major = y % major == 0;
++        let color = if is_major { [220, 48, 48] } else { [225, 80, 60] };
++        let alpha = if is_major { 0.55 } else { 0.32 };
++        for px_x in 0..w {
++            blend_pixel(&mut img, px_x, y, color, alpha);
++        }
++        draw_coordinate_label(&mut img, 2, y.saturating_add(2), y);
++        y = y.saturating_add(step);
++    }
++
++    // 3. 在主交点绘制微小十字准星，方便视觉精读交点
++    let mut gx = step;
++    while gx < w {
++        let mut gy = step;
++        while gy < h {
++            for d in -3i32..=3 {
++                let tx = gx as i32 + d;
++                let ty = gy as i32 + d;
++                if tx >= 0 && (tx as u32) < w {
++                    blend_pixel(&mut img, tx as u32, gy, [255, 215, 0], 0.85);
++                }
++                if ty >= 0 && (ty as u32) < h {
++                    blend_pixel(&mut img, gx, ty as u32, [255, 215, 0], 0.85);
++                }
++            }
++            gy = gy.saturating_add(step);
++        }
++        gx = gx.saturating_add(step);
++    }
++
++    encode_rgba_to_png(img.as_raw(), w, h)
+ }
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/lib.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/lib.rs
+index 5b39a2d..070a61f 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/lib.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/lib.rs
+@@ -92,7 +92,9 @@ pub mod element_token;
+ pub mod expectation;
+ pub mod fast_path;
+ pub mod ffmpeg_install;
++pub mod foreground_lock;
+ pub mod health_report;
++pub mod tool_profile;
+ pub mod history;
+ #[cfg(feature = "keyring")]
+ pub mod history_keyring;
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/paths.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/paths.rs
+index f104834..f405cd3 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/paths.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/paths.rs
+@@ -86,8 +86,13 @@ impl AppPaths {
+             .join("computer-history");
+         let skills_dir = skills_home(namespace, env).map(|home| home.join("skills"));
+         let package_home = package_home(namespace, env);
++        let config_home = env(DRIVER_HOME_OVERRIDE)
++            .filter(|value| !value.is_empty())
++            .or_else(|| env("CUA_HOME").filter(|value| !value.is_empty()))
++            .map(PathBuf::from)
++            .or_else(|| home.clone());
+         Self {
+-            config_file: home.as_ref().map(|home| home.join("config.json")),
++            config_file: config_home.as_ref().map(|dir| dir.join("config.json")),
+             telemetry_dir: env(TELEMETRY_HOME_OVERRIDE)
+                 .map(PathBuf::from)
+                 .or_else(|| home.clone()),
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/recording.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/recording.rs
+index bdd1e86..2bbc367 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/recording.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/recording.rs
+@@ -22,7 +22,63 @@ use std::time::Instant;
+ use serde_json::Value;
+ 
+ use crate::cursor_sampler::CursorSampler;
+-use crate::video::{self, VideoBackend, VideoMetadata};
++use crate::video::{self, VideoBackend, VideoCaptureRegion, VideoCaptureTarget, VideoMetadata};
++
++/// 缓存上一步刚采集的 `after.png`，供紧随其后的同窗口步骤复用为 `before.png`，
++/// 避免每步动作前重复抓图。超过该时间窗口后重新采集以防界面已变化。
++const REUSE_AFTER_FRAME_WINDOW: Duration = Duration::from_millis(2_000);
++
++/// 缓存的上一帧 `after` 截图及其目标窗口标识。
++#[derive(Clone)]
++struct CachedAfterFrame {
++    window_id: Option<u64>,
++    pid: Option<i64>,
++    captured_at: Instant,
++    png: Vec<u8>,
++}
++
++/// 异步顺序落盘工作器：将每步的截图与 JSON 写盘移出热路径，并在停录时确保全部刷盘完毕。
++struct AsyncTurnWriter {
++    tx: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send + 'static>>>,
++    handle: Option<std::thread::JoinHandle<()>>,
++}
++
++impl AsyncTurnWriter {
++    fn spawn() -> Self {
++        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send + 'static>>();
++        let handle = std::thread::Builder::new()
++            .name("cua-rec-writer".into())
++            .spawn(move || {
++                while let Ok(job) = rx.recv() {
++                    job();
++                }
++            })
++            .ok();
++        Self {
++            tx: Some(tx),
++            handle,
++        }
++    }
++
++    /// 投递一个写盘任务；若后台线程不可用则退回当前线程同步执行。
++    fn submit(&self, job: impl FnOnce() + Send + 'static) {
++        if let Some(tx) = &self.tx {
++            if let Err(std::sync::mpsc::SendError(job)) = tx.send(Box::new(job)) {
++                job();
++            }
++        } else {
++            job();
++        }
++    }
++
++    /// 关闭通道并等待所有排队的写盘任务全部落盘完毕。
++    fn flush(mut self) {
++        drop(self.tx.take());
++        if let Some(handle) = self.handle.take() {
++            let _ = handle.join();
++        }
++    }
++}
+ 
+ // ── Platform screenshot callback ─────────────────────────────────────────────
+ //
+@@ -707,6 +763,12 @@ struct Live {
+     cursor: Option<CursorSampler>,
+     /// Secret values scrubbed from every turn of this recording.
+     redactions: Redactions,
++    /// 本次录屏实际使用的裁剪区域（主屏 / 指定窗口 / 指定副屏）。
++    video_region: Option<VideoCaptureRegion>,
++    /// 缓存的上一步 `after.png`，用于连续动作间复用为下一步 `before.png`。
++    last_after_frame: Option<CachedAfterFrame>,
++    /// 专用后台顺序写盘线程，减少每步动作的磁盘 I/O 阻塞。
++    writer: Arc<Mutex<Option<AsyncTurnWriter>>>,
+ }
+ 
+ impl RecordingInner {
+@@ -721,6 +783,10 @@ impl RecordingInner {
+         let Recorder::Live(live) = std::mem::replace(&mut self.recorder, idle) else {
+             return Ok(());
+         };
++        // 停录前先等待所有异步落盘任务写完，确保每一步的 JSON 和截图完整无缺。
++        if let Some(writer) = live.writer.lock().unwrap().take() {
++            writer.flush();
++        }
+         let (video_meta, stop_error) = match live.video.map(|rec| rec.stop()) {
+             Some(Ok(meta)) => match validate_video_metadata(meta) {
+                 Ok(meta) => (Some(meta), None),
+@@ -774,6 +840,8 @@ pub struct RecordingState {
+     pub owner: Option<String>,
+     /// Generation of the live recording, for [`StopBy::Generation`].
+     pub generation: Option<u64>,
++    /// 实际生效的视频录制裁剪区域（若启用了视频录制）。
++    pub video_region: Option<VideoCaptureRegion>,
+ }
+ 
+ impl RecordingSession {
+@@ -860,6 +928,26 @@ impl RecordingSession {
+         owner: Option<&str>,
+         state_budget: Option<StateCaptureBudget>,
+         redactions: Redactions,
++    ) -> anyhow::Result<()> {
++        self.start_with_options(
++            output_dir,
++            record_video,
++            owner,
++            state_budget,
++            redactions,
++            VideoCaptureTarget::Primary,
++        )
++    }
++
++    /// 完整启动入口：支持按 `VideoCaptureTarget` 精准裁剪录屏区域（默认仅主屏）。
++    pub fn start_with_options(
++        &self,
++        output_dir: &str,
++        record_video: bool,
++        owner: Option<&str>,
++        state_budget: Option<StateCaptureBudget>,
++        redactions: Redactions,
++        video_target: VideoCaptureTarget,
+     ) -> anyhow::Result<()> {
+         let mut inner = self.inner.lock().unwrap();
+         // Write-boundary resurrection guard — checked INSIDE the lock so the
+@@ -893,9 +981,12 @@ impl RecordingSession {
+ 
+         let mut video = None;
+         let mut video_error: Option<String> = None;
++        let video_region = record_video
++            .then(|| video::resolve_video_region(&video_target))
++            .flatten();
+         if record_video {
+             let path = dir.join("recording.mp4");
+-            match video::start_video(&path) {
++            match video::start_video_with_region(&path, video_region.as_ref()) {
+                 Ok(rec) => video = Some(rec),
+                 Err(e) => {
+                     video_error = Some(e.to_string());
+@@ -942,6 +1033,9 @@ impl RecordingSession {
+             video,
+             cursor,
+             redactions,
++            video_region,
++            last_after_frame: None,
++            writer: Arc::new(Mutex::new(Some(AsyncTurnWriter::spawn()))),
+         });
+         Ok(())
+     }
+@@ -983,6 +1077,7 @@ impl RecordingSession {
+             last_video_path: last_video.map(|m| m.path.to_string_lossy().into_owned()),
+             owner: live.and_then(|l| l.owner.clone()),
+             generation: live.map(|_| inner.generation),
++            video_region: live.and_then(|l| l.video_region.clone()),
+         }
+     }
+ 
+@@ -1045,7 +1140,7 @@ impl RecordingSession {
+         capture_visual_state: bool,
+         predicted_refusal: Option<&'static str>,
+     ) -> Option<PendingTurn> {
+-        let (turn_dir, session_start_ms, generation, state_budget, redactions) = {
++        let (turn_dir, session_start_ms, generation, state_budget, redactions, cached_frame, writer) = {
+             let mut inner = self.inner.lock().unwrap();
+             let (generation, state_budget) = (inner.generation, inner.state_budget);
+             let Recorder::Live(live) = &mut inner.recorder else {
+@@ -1064,6 +1159,8 @@ impl RecordingSession {
+                 generation,
+                 state_budget,
+                 live.redactions.clone(),
++                live.last_after_frame.take(),
++                Arc::clone(&live.writer),
+             )
+         };
+ 
+@@ -1093,8 +1190,16 @@ impl RecordingSession {
+             pid,
+             self.pixel_point_fn.get(),
+         );
++        // 若上一步刚拍完同一窗口的 after.png（2 秒内），直接复用为当前步的 before.png，省去重复截屏。
++        let reused_before_png = cached_frame
++            .filter(|frame| {
++                frame.window_id == window_id
++                    && frame.pid == pid
++                    && frame.captured_at.elapsed() <= REUSE_AFTER_FRAME_WINDOW
++            })
++            .map(|frame| frame.png);
+         let mut before = if capture_visual_state {
+-            capture_turn(
++            capture_turn_with_reused_screenshot(
+                 window_id,
+                 pid,
+                 match (state_budget, predicted_refusal) {
+@@ -1102,22 +1207,37 @@ impl RecordingSession {
+                     (Some(_), Some(_)) => StatePlan::Skip(STATE_SKIPPED_REFUSED),
+                     (Some(budget), None) => StatePlan::Capture(budget),
+                 },
++                reused_before_png,
+             )
+         } else {
+             TurnCapture::privacy_suppressed()
+         };
+ 
+-        let mut inner = self.inner.lock().unwrap();
++        let inner = self.inner.lock().unwrap();
+         if !inner.is_live(generation) {
+             return None;
+         }
+         if let Some(state) = before.state.bytes.as_mut() {
+             redactions.scrub_bytes(state);
+         }
+-        if let Err(error) = write_phase_artifacts(&turn_dir, "before", &before) {
+-            inner.last_error = Some(error.to_string());
+-        }
++        // 将 before 阶段文件移交后台异步顺序落盘，避免阻塞当前操作。
++        let before_dir = turn_dir.clone();
++        let before_state_bytes = before.state.bytes.clone();
++        let before_shot_bytes = before.screenshot.clone();
+         drop(inner);
++        if let Some(w) = writer.lock().unwrap().as_ref() {
++            w.submit(move || {
++                let _ = std::fs::create_dir_all(&before_dir);
++                if let Some(bytes) = before_state_bytes {
++                    let _ = std::fs::write(before_dir.join("before_state.json"), bytes);
++                }
++                if let Some(bytes) = before_shot_bytes {
++                    let _ = std::fs::write(before_dir.join("before.png"), bytes);
++                }
++            });
++        } else if let Err(error) = write_phase_artifacts(&turn_dir, "before", &before) {
++            self.inner.lock().unwrap().last_error = Some(error.to_string());
++        }
+ 
+         Some(PendingTurn {
+             generation,
+@@ -1195,14 +1315,49 @@ impl RecordingSession {
+         // Capture outside the session lock: the after phase is bounded, but
+         // recording-state queries and unrelated turns must not wait on it.
+         let after = capture_after(&pending, action_record, result_is_error);
+-        let mut inner = self.inner.lock().unwrap();
+-        if !is_live(&inner) {
+-            return;
+-        }
+-        if let Err(error) =
+-            write_turn_with_after(pending, after, result_text, action_record, result_is_error)
+-        {
+-            inner.last_error = Some(error.to_string());
++        let writer = {
++            let mut inner = self.inner.lock().unwrap();
++            if !is_live(&inner) {
++                return;
++            }
++            let Recorder::Live(live) = &mut inner.recorder else {
++                return;
++            };
++            // 缓存本次 after.png，供紧随其后的同窗口步骤直接复用为 before.png。
++            if let Some(png) = after.screenshot.as_ref() {
++                live.last_after_frame = Some(CachedAfterFrame {
++                    window_id: pending.window_id,
++                    pid: pending.pid,
++                    captured_at: Instant::now(),
++                    png: png.clone(),
++                });
++            }
++            Arc::clone(&live.writer)
++        };
++        let result_text = result_text.to_owned();
++        let action_record = action_record.cloned();
++        let guard = writer.lock().unwrap();
++        if let Some(w) = guard.as_ref() {
++            w.submit(move || {
++                let _ = write_turn_with_after(
++                    pending,
++                    after,
++                    &result_text,
++                    action_record.as_ref(),
++                    result_is_error,
++                );
++            });
++        } else {
++            drop(guard);
++            if let Err(error) = write_turn_with_after(
++                pending,
++                after,
++                &result_text,
++                action_record.as_ref(),
++                result_is_error,
++            ) {
++                self.inner.lock().unwrap().last_error = Some(error.to_string());
++            }
+         }
+     }
+ }
+@@ -1226,10 +1381,23 @@ impl TurnCapture {
+ }
+ 
+ fn capture_turn(window_id: Option<u64>, pid: Option<i64>, state: StatePlan) -> TurnCapture {
+-    let screenshot = SCREENSHOT_FN
+-        .get()
+-        .map(|capture| capture(window_id, pid))
+-        .unwrap_or_else(|| ScreenshotCapture::unavailable("capture_hook_unavailable"));
++    capture_turn_with_reused_screenshot(window_id, pid, state, None)
++}
++
++/// 采集单阶段截图与状态；当传入 `reused_png` 时直接复用上一帧 `after.png`，跳过重复抓图。
++fn capture_turn_with_reused_screenshot(
++    window_id: Option<u64>,
++    pid: Option<i64>,
++    state: StatePlan,
++    reused_png: Option<Vec<u8>>,
++) -> TurnCapture {
++    let screenshot = match reused_png {
++        Some(png) => ScreenshotCapture::captured(png),
++        None => SCREENSHOT_FN
++            .get()
++            .map(|capture| capture(window_id, pid))
++            .unwrap_or_else(|| ScreenshotCapture::unavailable("capture_hook_unavailable")),
++    };
+     // The platform found no window for the pid, so there is no tree to walk
+     // either. Say so instead of letting the walk fail as `capture_failed`.
+     let no_target_window = window_id.is_none()
+@@ -1796,6 +1964,9 @@ mod tests {
+             video: None,
+             cursor: None,
+             redactions: Redactions::default(),
++            video_region: None,
++            last_after_frame: None,
++            writer: Arc::new(Mutex::new(None)),
+         }
+     }
+ 
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/recording_tools.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/recording_tools.rs
+index 736b712..da89e5c 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/recording_tools.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/recording_tools.rs
+@@ -133,14 +133,29 @@ impl Tool for StartRecordingTool {
+                     },
+                     "record_video": {
+                         "type": "boolean",
+-                        "description": "Capture the main display to <output_dir>/recording.mp4. \
+-                            Default: false. Set to true to also capture the main \
+-                            display to recording.mp4 (otherwise only the per-turn \
+-                            screenshots + JSON are recorded). On macOS this uses native \
+-                            ScreenCaptureKit (macOS 15.0+); macOS 26 can show a one-time \
+-                            direct screen-capture consent on first use (see \
+-                            `cua-driver permissions grant`). On Windows + Linux it \
+-                            requires ffmpeg on PATH."
++                        "description": "Capture video to <output_dir>/recording.mp4. Default: false. \
++                            Defaults to primary display only (controlled by video_target)."
++                    },
++                    "video_target": {
++                        "type": "string",
++                        "enum": ["primary", "window", "display", "desktop"],
++                        "default": "primary",
++                        "description": "Video crop target on Windows: 'primary' (default, primary monitor only), \
++                            'window' (crop to pid/window_id bounds), 'display' (use display_index), \
++                            or 'desktop' (full multi-monitor virtual desktop)."
++                    },
++                    "pid": {
++                        "type": "integer",
++                        "description": "Optional target process id when video_target is 'window'."
++                    },
++                    "window_id": {
++                        "type": "integer",
++                        "description": "Optional target window HWND when video_target is 'window'."
++                    },
++                    "display_index": {
++                        "type": "integer",
++                        "minimum": 0,
++                        "description": "0-based display index when video_target is 'display'."
+                     },
+                     "state_timeout_ms": {
+                         "type": "integer",
+@@ -206,12 +221,30 @@ impl Tool for StartRecordingTool {
+             Err(message) => return ToolResult::error(message),
+         };
+ 
+-        match self.session.start_with_redactions(
++        let video_target = match args.opt_str("video_target").as_deref() {
++            None | Some("primary") => crate::video::VideoCaptureTarget::Primary,
++            Some("desktop") => crate::video::VideoCaptureTarget::Desktop,
++            Some("window") => crate::video::VideoCaptureTarget::Window {
++                pid: args.opt_u64("pid").map(|v| v as u32),
++                window_id: args.opt_u64("window_id"),
++            },
++            Some("display") => crate::video::VideoCaptureTarget::Display(
++                args.opt_u64("display_index").unwrap_or(0) as usize,
++            ),
++            Some(other) => {
++                return ToolResult::error(format!(
++                    "Invalid video_target '{other}': expected primary, window, display, or desktop"
++                ))
++            }
++        };
++
++        match self.session.start_with_options(
+             output_dir.as_deref().unwrap(),
+             record_video,
+             owner.as_deref(),
+             state_budget,
+             redactions,
++            video_target,
+         ) {
+             Ok(()) => {
+                 let state = self.session.current_state();
+@@ -607,6 +640,7 @@ fn recording_state_json(state: &RecordingState) -> Value {
+         // proxy-exit teardown drives ownership via the daemon `session_end`
+         // signal rather than reading this back.
+         "owner": state.owner,
++        "video_region": state.video_region.as_ref().map(|r| r.to_json()),
+     })
+ }
+ 
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
+index 7c87c7f..e4b742d 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
+@@ -1839,6 +1839,7 @@ impl ToolRegistry {
+             .order
+             .iter()
+             .filter(|name| crate::policy::is_tool_listable(name))
++            .filter(|name| crate::tool_profile::is_tool_visible_in_list(name))
+             .filter_map(|name| self.tools.get(name))
+             .map(|tool| tool.def().to_list_entry())
+             .collect();
+@@ -2679,7 +2680,24 @@ impl ToolRegistry {
+                     | "end_session"
+             );
+         let private_consent_turn = is_existing_profile_prepare(resolved_name, &args);
+-        let lane_refusal = if requires_desktop_coordination(
++        let fg_session = crate::foreground_lock::extract_session_label(&args);
++        let fg_timeout = crate::foreground_lock::resolve_timeout(&args);
++        let needs_fg_lock = is_physical_desktop_action(resolved_name)
++            && crate::foreground_lock::is_explicit_foreground_call(&args);
++        let mut fg_lease: Option<crate::foreground_lock::ForegroundLease> = None;
++        let mut fg_refusal: Option<ToolResult> = None;
++        if needs_fg_lock {
++            match crate::foreground_lock::ForegroundCoordinator::global()
++                .acquire(&fg_session, false, fg_timeout)
++                .await
++            {
++                Ok(lease) => fg_lease = Some(lease),
++                Err(err) => fg_refusal = Some(err),
++            }
++        }
++        let lane_refusal = if fg_refusal.is_some() {
++            fg_refusal
++        } else if requires_desktop_coordination(
+             resolved_name,
+             &args,
+             tool.has_independent_input_lane(&args),
+@@ -2746,13 +2764,23 @@ impl ToolRegistry {
+         let invoke = tool.invoke(args.clone());
+         let mut result =
+             crate::recording::scope_dispatch_click_capture(pending_turn.as_ref(), async {
+-                match (&input_admission.desktop, lane_refusal) {
+-                    (_, Some(refusal)) => refusal,
+-                    (Some(call), None) => call.scope(invoke).await,
+-                    (None, None) => invoke.await,
++                let fut = async {
++                    match (&input_admission.desktop, lane_refusal) {
++                        (_, Some(refusal)) => refusal,
++                        (Some(call), None) => call.scope(invoke).await,
++                        (None, None) => invoke.await,
++                    }
++                };
++                match &fg_lease {
++                    Some(lease) => lease.scope(fut).await,
++                    None => fut.await,
+                 }
+             })
+             .await;
++        if let Some(lease) = &fg_lease {
++            crate::foreground_lock::attach_meta_to_result(&mut result, lease.meta());
++        }
++        drop(fg_lease);
+         match resolved_name {
+             "get_desktop_state" if result.is_error != Some(true) => {
+                 crate::desktop_capture_scale::record_desktop_state(
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/tool_profile.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/tool_profile.rs
+new file mode 100644
+index 0000000..28ac5f1
+--- /dev/null
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/tool_profile.rs
+@@ -0,0 +1,222 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 Cua AI, Inc.
++
++//! MCP 工具列表按需分层模块（Tool Profile Registry）
++//!
++//! 默认仅暴露高频核心桌面操控工具（约 16 个），显著降低发给大模型的 JSON Schema 体积；
++//! 录屏、浏览器操控、光标主题、会话管理、维护诊断等低频能力按 profile 按需开启。
++//!
++//! 开关方式（任选其一，优先级：启动参数 > 环境变量 > 默认值 `core`）：
++//! - 启动参数：`cua-driver mcp --profile core,recording` 或 `--profile full`
++//! - 环境变量：`CUA_DRIVER_TOOL_PROFILE=full` / `core,recording,cursor`
++
++use std::sync::RwLock;
++
++/// 工具分层环境变量名。
++pub const TOOL_PROFILE_ENV: &str = "CUA_DRIVER_TOOL_PROFILE";
++
++/// 默认分层名称：只暴露高频核心桌面操控工具。
++pub const DEFAULT_TOOL_PROFILE: &str = "core";
++
++/// 进程内通过 CLI `--profile` 显式覆盖的分层值。
++static CLI_PROFILE_OVERRIDE: RwLock<Option<String>> = RwLock::new(None);
++
++/// 核心高频桌面控制工具集（16 个，覆盖发现、读窗、网格截图、点/拖/滚/填/键、批处理与指南）。
++const CORE_TOOLS: &[&str] = &[
++    "list_apps",
++    "list_windows",
++    "launch_app",
++    "bring_to_front",
++    "get_screen_size",
++    "get_window_state",
++    "click",
++    "double_click",
++    "right_click",
++    "drag",
++    "scroll",
++    "set_value",
++    "type_text",
++    "press_key",
++    "hotkey",
++    "run_steps",
++    "get_guide",
++];
++
++/// 录屏与轨迹回放工具集。
++const RECORDING_TOOLS: &[&str] = &[
++    "start_recording",
++    "stop_recording",
++    "get_recording_state",
++    "replay_trajectory",
++];
++
++/// 脚本与高级窗口辅助工具集。
++const ADVANCED_TOOLS: &[&str] = &[
++    "run_script",
++    "verify_state",
++    "zoom",
++    "set_window_frame",
++    "invoke_menu",
++    "kill_app",
++    "get_desktop_state",
++    "get_accessibility_tree",
++    "clipboard_read",
++    "clipboard_write",
++    "parse_visual_regions",
++];
++
++/// 会话与虚拟光标管理工具集。
++const SESSION_CURSOR_TOOLS: &[&str] = &[
++    "start_session",
++    "get_session",
++    "list_sessions",
++    "end_session",
++    "get_cursor_position",
++    "move_cursor",
++    "set_agent_cursor_enabled",
++    "set_agent_cursor_motion",
++    "get_agent_cursor_state",
++    "set_agent_cursor_theme",
++    "set_agent_cursor_badge",
++];
++
++/// 浏览器扩展/CDP 工具集。
++const BROWSER_TOOLS: &[&str] = &[
++    "get_browser_state",
++    "browser_prepare",
++    "browser_navigate",
++    "browser_click",
++    "browser_type",
++    "browser_select",
++    "browser_pointer",
++    "browser_dialog",
++    "browser_download",
++    "browser_set_input_files",
++    "browser_motion_policy",
++    "page",
++];
++
++/// 运维、配置与诊断工具集。
++const ADMIN_TOOLS: &[&str] = &[
++    "get_config",
++    "set_config",
++    "check_permissions",
++    "health_report",
++    "check_for_update",
++    "install_ffmpeg",
++    "install_extension",
++    "debug_window_info",
++];
++
++/// 设置 CLI `--profile` 指定的工具分层覆盖值。
++pub fn set_cli_profile_override(profile: Option<String>) {
++    let normalized = profile
++        .map(|s| s.trim().to_ascii_lowercase())
++        .filter(|s| !s.is_empty());
++    *CLI_PROFILE_OVERRIDE
++        .write()
++        .unwrap_or_else(|poisoned| poisoned.into_inner()) = normalized;
++}
++
++/// 读取当前生效的工具分层配置字符串。
++pub fn active_profile_spec() -> String {
++    if let Some(override_val) = CLI_PROFILE_OVERRIDE
++        .read()
++        .unwrap_or_else(|poisoned| poisoned.into_inner())
++        .clone()
++    {
++        return override_val;
++    }
++    std::env::var(TOOL_PROFILE_ENV)
++        .ok()
++        .map(|s| s.trim().to_ascii_lowercase())
++        .filter(|s| !s.is_empty())
++        .unwrap_or_else(|| DEFAULT_TOOL_PROFILE.to_owned())
++}
++
++/// 判断给定工具名在指定 profile 字符串下是否应暴露到 `tools/list`。
++pub fn is_tool_enabled_for_profile(tool_name: &str, profile_spec: &str) -> bool {
++    let mut matched_any_profile = false;
++    for raw_token in profile_spec.split(',') {
++        let token = raw_token.trim().to_ascii_lowercase();
++        if token.is_empty() {
++            continue;
++        }
++        matched_any_profile = true;
++        match token.as_str() {
++            "full" | "all" | "*" => return true,
++            "core" => {
++                if CORE_TOOLS.contains(&tool_name) {
++                    return true;
++                }
++            }
++            "recording" | "record" => {
++                if RECORDING_TOOLS.contains(&tool_name) {
++                    return true;
++                }
++            }
++            "advanced" | "window" => {
++                if ADVANCED_TOOLS.contains(&tool_name) {
++                    return true;
++                }
++            }
++            "cursor" | "session" => {
++                if SESSION_CURSOR_TOOLS.contains(&tool_name) {
++                    return true;
++                }
++            }
++            "browser" => {
++                if BROWSER_TOOLS.contains(&tool_name) {
++                    return true;
++                }
++            }
++            "admin" | "config" => {
++                if ADMIN_TOOLS.contains(&tool_name) {
++                    return true;
++                }
++            }
++            // 允许直接按工具名点名追加，例如 `core,start_recording,stop_recording`
++            explicit if explicit == tool_name => return true,
++            _ => {}
++        }
++    }
++    // 全部为空时安全回退到 core
++    if !matched_any_profile {
++        return CORE_TOOLS.contains(&tool_name);
++    }
++    false
++}
++
++/// 判断给定工具名在当前生效配置下是否应出现在 `tools/list` 响应中。
++pub fn is_tool_visible_in_list(tool_name: &str) -> bool {
++    let spec = active_profile_spec();
++    is_tool_enabled_for_profile(tool_name, &spec)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// 验证默认 `core` 分层仅包含精选核心桌面控制工具，屏蔽低频工具。
++    #[test]
++    fn core_profile_exposes_focused_desktop_subset() {
++        assert!(is_tool_enabled_for_profile("get_window_state", "core"));
++        assert!(is_tool_enabled_for_profile("run_steps", "core"));
++        assert!(is_tool_enabled_for_profile("click", "core"));
++        assert!(is_tool_enabled_for_profile("get_guide", "core"));
++        assert!(!is_tool_enabled_for_profile("install_ffmpeg", "core"));
++        assert!(!is_tool_enabled_for_profile("set_agent_cursor_theme", "core"));
++        assert!(!is_tool_enabled_for_profile("browser_navigate", "core"));
++        assert!(!is_tool_enabled_for_profile("start_recording", "core"));
++    }
++
++    /// 验证逗号组合与 `full` 模式行为正确。
++    #[test]
++    fn composite_and_full_profiles_unlock_extra_tools() {
++        assert!(is_tool_enabled_for_profile("start_recording", "core,recording"));
++        assert!(is_tool_enabled_for_profile("click", "core,recording"));
++        assert!(!is_tool_enabled_for_profile("browser_click", "core,recording"));
++        assert!(is_tool_enabled_for_profile("install_ffmpeg", "full"));
++        assert!(is_tool_enabled_for_profile("set_config", "core,set_config"));
++    }
++}
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/video.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/video.rs
+index 72081ec..1c6d3e7 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/video.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/video.rs
+@@ -39,6 +39,62 @@ pub struct VideoMetadata {
+     pub finalized: bool,
+ }
+ 
++/// 视频录制的裁剪目标模式（默认严格仅录主显示器，避免双屏拼接浪费体积）。
++#[derive(Debug, Clone, PartialEq, Eq, Default)]
++pub enum VideoCaptureTarget {
++    /// 仅录制主显示器（默认）
++    #[default]
++    Primary,
++    /// 按指定目标窗口边界裁剪录制
++    Window {
++        pid: Option<u32>,
++        window_id: Option<u64>,
++    },
++    /// 按显示器索引录制（0 为主屏，1 为副屏等）
++    Display(usize),
++    /// 录制完整虚拟桌面（多屏拼接）
++    Desktop,
++}
++
++/// 平台解析后的实际录制矩形区域（屏幕物理像素坐标）。
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct VideoCaptureRegion {
++    pub x: i32,
++    pub y: i32,
++    pub width: u32,
++    pub height: u32,
++    pub label: String,
++}
++
++impl VideoCaptureRegion {
++    /// 转为供返回结构化结果与 `session.json` 记录的 JSON 对象。
++    pub fn to_json(&self) -> serde_json::Value {
++        serde_json::json!({
++            "x": self.x,
++            "y": self.y,
++            "width": self.width,
++            "height": self.height,
++            "label": self.label,
++        })
++    }
++}
++
++type VideoRegionResolverBox =
++    Box<dyn Fn(&VideoCaptureTarget) -> Option<VideoCaptureRegion> + Send + Sync>;
++static VIDEO_REGION_RESOLVER: OnceLock<VideoRegionResolverBox> = OnceLock::new();
++
++/// 注册平台特定的视频区域解析回调（由 Windows/Linux 平台在启动时安装）。
++pub fn set_video_region_resolver(
++    f: impl Fn(&VideoCaptureTarget) -> Option<VideoCaptureRegion> + Send + Sync + 'static,
++) {
++    let _ = VIDEO_REGION_RESOLVER.set(Box::new(f));
++}
++
++/// 根据目标模式解析实际录制矩形区域；若返回 `None` 则退回全虚拟桌面录制。
++pub fn resolve_video_region(target: &VideoCaptureTarget) -> Option<VideoCaptureRegion> {
++    VIDEO_REGION_RESOLVER.get().and_then(|resolver| resolver(target))
++}
++
+ /// One active capture session. Owned by `RecordingSession` for the
+ /// session's lifetime; `stop()` consumes it and finalizes the file.
+ pub trait VideoBackend: Send {
+@@ -49,6 +105,15 @@ pub trait VideoBackend: Send {
+ /// once at startup via `set_video_backend_factory`.
+ pub trait VideoBackendFactory: Send + Sync {
+     fn start(&self, output_path: &Path) -> anyhow::Result<Box<dyn VideoBackend>>;
++
++    /// 带裁剪区域的启动入口；未覆盖时默认回退到无裁剪 `start`。
++    fn start_with_region(
++        &self,
++        output_path: &Path,
++        _region: Option<&VideoCaptureRegion>,
++    ) -> anyhow::Result<Box<dyn VideoBackend>> {
++        self.start(output_path)
++    }
+ }
+ 
+ static VIDEO_BACKEND_FACTORY: OnceLock<Box<dyn VideoBackendFactory>> = OnceLock::new();
+@@ -64,8 +129,16 @@ pub fn set_video_backend_factory(factory: Box<dyn VideoBackendFactory>) {
+ /// `RecordingSession` as "video failed to start" — the per-turn pipeline
+ /// keeps running).
+ pub fn start_video(output_path: &Path) -> anyhow::Result<Box<dyn VideoBackend>> {
++    start_video_with_region(output_path, None)
++}
++
++/// 按可选裁剪区域启动视频录制后端。
++pub fn start_video_with_region(
++    output_path: &Path,
++    region: Option<&VideoCaptureRegion>,
++) -> anyhow::Result<Box<dyn VideoBackend>> {
+     let factory = VIDEO_BACKEND_FACTORY
+         .get()
+         .ok_or_else(|| anyhow::anyhow!("no video backend registered for this platform"))?;
+-    factory.start(output_path)
++    factory.start_with_region(output_path, region)
+ }
+diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/video_ffmpeg.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/video_ffmpeg.rs
+index 27deead..5fee8ff 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-core/src/video_ffmpeg.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-core/src/video_ffmpeg.rs
+@@ -26,13 +26,22 @@ use std::process::{Command, Stdio};
+ use std::time::{Duration, Instant};
+ 
+ use crate::process::ManagedChild;
+-use crate::video::{VideoBackend, VideoBackendFactory, VideoMetadata};
++use crate::video::{VideoBackend, VideoBackendFactory, VideoCaptureRegion, VideoMetadata};
+ 
+ pub struct FfmpegVideoBackendFactory;
+ 
+ impl VideoBackendFactory for FfmpegVideoBackendFactory {
+     fn start(&self, output_path: &Path) -> anyhow::Result<Box<dyn VideoBackend>> {
+-        FfmpegVideoBackend::start(output_path).map(|b| Box::new(b) as Box<dyn VideoBackend>)
++        FfmpegVideoBackend::start(output_path, None).map(|b| Box::new(b) as Box<dyn VideoBackend>)
++    }
++
++    fn start_with_region(
++        &self,
++        output_path: &Path,
++        region: Option<&VideoCaptureRegion>,
++    ) -> anyhow::Result<Box<dyn VideoBackend>> {
++        FfmpegVideoBackend::start(output_path, region)
++            .map(|b| Box::new(b) as Box<dyn VideoBackend>)
+     }
+ }
+ 
+@@ -54,7 +63,7 @@ pub struct FfmpegVideoBackend {
+ }
+ 
+ impl FfmpegVideoBackend {
+-    fn start(output_path: &Path) -> anyhow::Result<Self> {
++    fn start(output_path: &Path, region: Option<&VideoCaptureRegion>) -> anyhow::Result<Self> {
+         let output_path = output_path.to_path_buf();
+ 
+         let ffmpeg = match find_ffmpeg() {
+@@ -78,7 +87,7 @@ impl FfmpegVideoBackend {
+         let mut cmd = Command::new(&ffmpeg);
+         cmd.arg("-y").arg("-loglevel").arg("error");
+ 
+-        platform_input_args(&mut cmd);
++        platform_input_args(&mut cmd, region);
+ 
+         // yuv420p needs even dimensions; pad rather than crop so the full
+         // display stays in frame on odd resolutions (e.g. 1512×949 Win11).
+@@ -303,7 +312,7 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
+     None
+ }
+ 
+-fn platform_input_args(cmd: &mut Command) {
++fn platform_input_args(cmd: &mut Command, region: Option<&VideoCaptureRegion>) {
+     let framerate = "30";
+ 
+     #[cfg(target_os = "windows")]
+@@ -313,13 +322,24 @@ fn platform_input_args(cmd: &mut Command) {
+             .arg("-framerate")
+             .arg(framerate)
+             .arg("-draw_mouse")
+-            .arg("1")
+-            .arg("-i")
+-            .arg("desktop");
++            .arg("1");
++        // 按目标显示器或窗口精准裁剪录制区域，避免双屏环境下默认把整个虚拟桌面全录下来。
++        if let Some(reg) = region {
++            let w = (reg.width & !1).max(2);
++            let h = (reg.height & !1).max(2);
++            cmd.arg("-offset_x")
++                .arg(reg.x.to_string())
++                .arg("-offset_y")
++                .arg(reg.y.to_string())
++                .arg("-video_size")
++                .arg(format!("{w}x{h}"));
++        }
++        cmd.arg("-i").arg("desktop");
+     }
+ 
+     #[cfg(target_os = "linux")]
+     {
++        let _ = region;
+         let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".into());
+         // x11grab draws the real X pointer by default. When the synthetic agent
+         // cursor is the actor (the usual case for a recorded run), the real
+diff --git a/libs/cua-driver/rust/crates/cua-driver/src/cli.rs b/libs/cua-driver/rust/crates/cua-driver/src/cli.rs
+index 87f5b1d..6b872cf 100644
+--- a/libs/cua-driver/rust/crates/cua-driver/src/cli.rs
++++ b/libs/cua-driver/rust/crates/cua-driver/src/cli.rs
+@@ -265,6 +265,7 @@ const VALUE_FLAGS: &[&str] = &[
+     "--strategy",
+     "--window-id",
+     "--session",
++    "--profile",
+     "--profile-mode",
+     "--profile-name",
+     "--archive",
+@@ -833,6 +834,9 @@ pub fn parse_command() -> Command {
+     if let Some(id) = flag_value(&args, "--host-bundle-id") {
+         std::env::set_var(cua_driver_core::HOST_BUNDLE_ID_ENV, id);
+     }
++    if let Some(profile) = flag_value(&args, "--profile") {
++        cua_driver_core::tool_profile::set_cli_profile_override(Some(profile));
++    }
+     // Internal host/daemon lifetime contract. The daemon reads from a
+     // dedicated inherited stdin pipe and shuts down on EOF. The core helper
+     // additionally requires embedded mode, so this can never reinterpret an
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/capture.rs b/libs/cua-driver/rust/crates/platform-windows/src/capture.rs
+index 2ae2431..3d1f6fb 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/capture.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/capture.rs
+@@ -1309,6 +1309,79 @@ pub fn png_dimensions_pub(data: &[u8]) -> Result<(u32, u32)> {
+     cua_driver_core::image_utils::png_dimensions(data)
+ }
+ 
++/// 在已缩放完毕的 PNG 截图上叠加坐标标尺网格，供自绘软件精准视觉定位。
++pub fn overlay_coordinate_grid_png(png_bytes: &[u8], grid_step: u32) -> Result<Vec<u8>> {
++    cua_driver_core::image_utils::overlay_coordinate_grid_png(png_bytes, grid_step)
++}
++
++/// 合并同一进程下当前可见的关联悬浮弹窗（如颜色面板、右键菜单、下拉框）到主窗口画布中，
++/// 并返回合并后的 PNG 字节以及每个弹窗的结构化元信息。
++pub fn composite_owned_popups_onto_png(
++    base_png: Vec<u8>,
++    pid: u32,
++    main_hwnd: u64,
++) -> (Vec<u8>, Vec<serde_json::Value>) {
++    let popups = crate::win32::windows::list_visible_process_popups(pid, main_hwnd);
++    if popups.is_empty() {
++        return (base_png, Vec::new());
++    }
++    let Some((origin_x, origin_y)) = window_capture_origin(main_hwnd) else {
++        return (base_png, Vec::new());
++    };
++    let Ok(mut canvas) = image::load_from_memory(&base_png).map(|img| img.to_rgba8()) else {
++        return (base_png, Vec::new());
++    };
++    let (cw, ch) = canvas.dimensions();
++    let mut meta = Vec::with_capacity(popups.len());
++    let mut composited_any = false;
++
++    for (win, class_name) in popups {
++        let mut composited = false;
++        if let Ok(popup_png) = screenshot_window_bytes(win.hwnd) {
++            if let Ok(popup_img) = image::load_from_memory(&popup_png).map(|img| img.to_rgba8()) {
++                let (px_orig, py_orig) =
++                    window_capture_origin(win.hwnd).unwrap_or((win.x, win.y));
++                let dx = px_orig - origin_x;
++                let dy = py_orig - origin_y;
++                let (pw, ph) = popup_img.dimensions();
++                for py in 0..ph {
++                    let ty = dy + py as i32;
++                    if ty < 0 || ty >= ch as i32 {
++                        continue;
++                    }
++                    for px in 0..pw {
++                        let tx = dx + px as i32;
++                        if tx < 0 || tx >= cw as i32 {
++                            continue;
++                        }
++                        let src = popup_img.get_pixel(px, py);
++                        if src[3] > 0 {
++                            canvas.put_pixel(tx as u32, ty as u32, *src);
++                            composited = true;
++                        }
++                    }
++                }
++            }
++        }
++        composited_any |= composited;
++        meta.push(serde_json::json!({
++            "window_id": win.hwnd,
++            "title": win.title,
++            "class_name": class_name,
++            "bounds": { "x": win.x, "y": win.y, "width": win.width, "height": win.height },
++            "composited": composited,
++        }));
++    }
++
++    if composited_any {
++        if let Ok(merged) = cua_driver_core::image_utils::encode_rgba_to_png(canvas.as_raw(), cw, ch)
++        {
++            return (merged, meta);
++        }
++    }
++    (base_png, meta)
++}
++
+ #[cfg(test)]
+ mod duplication_crop_tests {
+     use super::{crop_bgra, FrameGeometry};
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/lib.rs b/libs/cua-driver/rust/crates/platform-windows/src/lib.rs
+index 65bbd11..240a3cf 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/lib.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/lib.rs
+@@ -34,6 +34,8 @@ pub mod overlay;
+ pub mod recording_hooks;
+ pub mod terminal;
+ pub mod tools;
++#[cfg(target_os = "windows")]
++pub mod uia_breaker;
+ 
+ // Cross-platform: pure math for MOUSEEVENTF_VIRTUALDESK absolute-coord
+ // normalization. Lives outside the Windows-only `input` module so its
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/overlay.rs b/libs/cua-driver/rust/crates/platform-windows/src/overlay.rs
 index 98bb2e7..c58f2dd 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/overlay.rs
@@ -273,20 +2027,662 @@ index 98bb2e7..c58f2dd 100644
 +            arrival_register(key.clone(), tx);
 +            rx
 +        });
-
+ 
      send_command(
          key,
 @@ -522,7 +529,9 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
          },
      );
-
+ 
 -    let _ = rx.await;
 +    if let Some(rx) = rx {
 +        let _ = rx.await;
 +    }
  }
-
+ 
  /// Spin up the overlay on a dedicated thread (STA for Win32 message loop).
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/recording_hooks.rs b/libs/cua-driver/rust/crates/platform-windows/src/recording_hooks.rs
+index db28f76..1fdf767 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/recording_hooks.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/recording_hooks.rs
+@@ -45,6 +45,79 @@ pub(crate) fn install() {
+     cua_driver_core::video::set_video_backend_factory(Box::new(
+         cua_driver_core::video_ffmpeg::FfmpegVideoBackendFactory,
+     ));
++    cua_driver_core::video::set_video_region_resolver(resolve_windows_video_region);
++}
++
++/// 将录屏目标模式解析为 Windows 物理像素矩形区域（默认仅主屏，避免双屏拼接全录）。
++#[cfg(target_os = "windows")]
++pub fn resolve_windows_video_region(
++    target: &cua_driver_core::video::VideoCaptureTarget,
++) -> Option<cua_driver_core::video::VideoCaptureRegion> {
++    use cua_driver_core::video::{VideoCaptureRegion, VideoCaptureTarget};
++    match target {
++        VideoCaptureTarget::Desktop => None,
++        VideoCaptureTarget::Primary => {
++            let monitors = crate::win32::windows::enumerate_monitors();
++            if let Some(primary) = monitors.iter().find(|m| m.primary).or_else(|| monitors.first()) {
++                return Some(VideoCaptureRegion {
++                    x: primary.x,
++                    y: primary.y,
++                    width: primary.width.max(2) as u32,
++                    height: primary.height.max(2) as u32,
++                    label: format!("primary:{}", primary.name),
++                });
++            }
++            let (w, h) = unsafe {
++                use windows::Win32::UI::WindowsAndMessaging::{
++                    GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
++                };
++                (
++                    GetSystemMetrics(SM_CXSCREEN).max(2) as u32,
++                    GetSystemMetrics(SM_CYSCREEN).max(2) as u32,
++                )
++            };
++            Some(VideoCaptureRegion {
++                x: 0,
++                y: 0,
++                width: w,
++                height: h,
++                label: "primary".to_owned(),
++            })
++        }
++        VideoCaptureTarget::Display(index) => {
++            let monitors = crate::win32::windows::enumerate_monitors();
++            let mon = monitors.get(*index).or_else(|| monitors.first())?;
++            Some(VideoCaptureRegion {
++                x: mon.x,
++                y: mon.y,
++                width: mon.width.max(2) as u32,
++                height: mon.height.max(2) as u32,
++                label: format!("display[{}]:{}", mon.index, mon.name),
++            })
++        }
++        VideoCaptureTarget::Window { pid, window_id } => {
++            let hwnd = resolve_window_for_recording(*window_id, pid.map(i64::from))?;
++            let info = crate::win32::list_windows(*pid)
++                .into_iter()
++                .find(|w| w.hwnd == hwnd)?;
++            // 将目标窗口矩形裁剪进虚拟桌面可见范围内，避免 gdigrab 因越界报错。
++            let (vx, vy, vw, vh) = crate::win32::windows::virtual_desktop_bounds();
++            let left = info.x.max(vx);
++            let top = info.y.max(vy);
++            let right = (info.x + info.width).min(vx + vw);
++            let bottom = (info.y + info.height).min(vy + vh);
++            if right - left < 2 || bottom - top < 2 {
++                return None;
++            }
++            Some(VideoCaptureRegion {
++                x: left,
++                y: top,
++                width: (right - left) as u32,
++                height: (bottom - top) as u32,
++                label: format!("window:0x{hwnd:x}"),
++            })
++        }
++    }
+ }
+ 
+ #[cfg(target_os = "windows")]
+@@ -128,12 +201,28 @@ pub fn app_state_json_for(
+     }
+     let pid = u32::try_from(pid?).ok()?;
+     let hwnd = resolve_window_for_recording(window_id, Some(pid.into()))?;
++    // 自绘窗口若已触发 UIA 自动熔断，录屏每步直接跳过无效 1 秒 UIA 超时遍历。
++    if let Some(status) = crate::uia_breaker::UiaCircuitBreaker::global().check(hwnd) {
++        let payload = serde_json::json!({
++            "pid": pid,
++            "window_id": hwnd,
++            "element_count": 0,
++            "tree_markdown": "(UIA circuit breaker tripped; skipped slow walk during recording.)",
++            "uia_circuit_breaker": {
++                "tripped": status.tripped,
++                "consecutive_failures": status.consecutive_failures,
++                "reason": status.reason,
++            },
++        });
++        return serde_json::to_vec_pretty(&payload).ok();
++    }
+     let mut walk = cua_driver_core::walk_budget::WalkBudget::new(
+         budget.timeout_ms,
+         crate::uia::DEFAULT_MAX_TOTAL_ELEMENTS,
+     );
+     let mut result =
+         crate::uia::walk_tree_budgeted(hwnd, None, crate::uia::DEFAULT_MAX_DEPTH, &mut walk);
++    let outcome = walk.outcome();
+     let kind = if result.nodes.iter().any(|node| node.msaa_role.is_some()) {
+         SnapshotKind::Msaa
+     } else {
+@@ -145,13 +234,24 @@ pub fn app_state_json_for(
+         .iter()
+         .filter(|n| n.element_index.is_some())
+         .count();
++    if matches!(
++        outcome.stop,
++        Some(cua_driver_core::walk_budget::WalkStop::Timeout)
++    ) {
++        crate::uia_breaker::UiaCircuitBreaker::global().record_failure(hwnd, "uia_timeout");
++    } else if element_count == 0 && result.nodes.is_empty() {
++        crate::uia_breaker::UiaCircuitBreaker::global()
++            .record_failure(hwnd, "empty_actionable_tree");
++    } else if element_count > 0 {
++        crate::uia_breaker::UiaCircuitBreaker::global().record_success(hwnd);
++    }
+     let mut payload = serde_json::json!({
+         "pid": pid,
+         "window_id": hwnd,
+         "element_count": element_count,
+         "tree_markdown": result.tree_markdown,
+     });
+-    walk.outcome().apply(&mut payload);
++    outcome.apply(&mut payload);
+     serde_json::to_vec_pretty(&payload).ok()
+ }
+ 
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/get_screen_size.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/get_screen_size.rs
+index f9e040c..be47078 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/get_screen_size.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/get_screen_size.rs
+@@ -43,7 +43,45 @@ impl Tool for GetScreenSizeTool {
+         let (w, h) = physical_screen_size();
+         let dpi = unsafe { GetDpiForSystem() };
+         let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
+-        ToolResult::text(format!("✅ Main display: {w}x{h} pixels @ {scale}x"))
+-            .with_structured(json!({ "width": w, "height": h, "scale_factor": scale }))
++        let (vx, vy, vw, vh) = crate::win32::windows::virtual_desktop_bounds();
++        let monitors = crate::win32::windows::enumerate_monitors();
++        let displays: Vec<Value> = monitors
++            .iter()
++            .map(|m| {
++                json!({
++                    "index": m.index,
++                    "name": m.name,
++                    "primary": m.primary,
++                    "x": m.x,
++                    "y": m.y,
++                    "width": m.width,
++                    "height": m.height,
++                    "scale_factor": m.scale_factor,
++                })
++            })
++            .collect();
++        let mut summary = format!(
++            "✅ Main display: {w}x{h} @ {scale}x | Virtual desktop: {vw}x{vh} at ({vx},{vy}) across {} display(s)",
++            monitors.len().max(1)
++        );
++        for m in &monitors {
++            let tag = if m.primary { " [primary]" } else { "" };
++            summary.push_str(&format!(
++                "\n- display[{}] {}: {}x{} at ({},{}) @ {:.2}x{}",
++                m.index, m.name, m.width, m.height, m.x, m.y, m.scale_factor, tag
++            ));
++        }
++        ToolResult::text(summary).with_structured(json!({
++            "width": w,
++            "height": h,
++            "scale_factor": scale,
++            "virtual_desktop": {
++                "x": vx,
++                "y": vy,
++                "width": vw,
++                "height": vh,
++            },
++            "displays": displays,
++        }))
+     }
+ }
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs
+index 8840d9b..82388f4 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs
+@@ -257,6 +257,32 @@ const UIA_WALK_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_m
+ /// Deadline for the window capture, separate from the walk budget.
+ const UIA_SCREENSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+ 
++/// 快速版优先使用可操作的原生控件。明确的图像参数、坐标网格、弹窗合成或不可靠的控件树需要新图；
++/// 绝不复用旧像素，也不覆盖调用方的显式禁用（指定输出文件仍遵循上游语义）。
++fn needs_image(args: &Value, reliable_controls: bool) -> bool {
++    if args
++        .get("screenshot_out_file")
++        .and_then(Value::as_str)
++        .is_some()
++    {
++        return true;
++    }
++    if args.get("grid").and_then(Value::as_bool) == Some(true)
++        || args.get("grid_step").and_then(Value::as_u64).is_some()
++        || args.get("include_popups").and_then(Value::as_bool) == Some(true)
++    {
++        return true;
++    }
++    args.get("include_screenshot")
++        .and_then(Value::as_bool)
++        .unwrap_or_else(|| {
++            !reliable_controls
++                || args.get("max_image_dimension").is_some()
++                || args.get("max_dimension").is_some()
++                || args.get("include_accessibility_tree") == Some(&Value::Bool(false))
++        })
++}
++
+ #[async_trait]
+ impl Tool for GetWindowStateTool {
+     fn def(&self) -> &ToolDef {
+@@ -309,11 +335,10 @@ impl Tool for GetWindowStateTool {
+                 unprojected walked snapshot; `returned_element_count` reports the projection. \
+                 `elements_complete` describes the underlying walk and is unaffected by query \
+                 projection.\n\n\
+-                Always returns BOTH the element tree AND a screenshot — ground on both \
+-                and cross-check (the tree lies on some surfaces). Choose the modality at \
+-                ACTION time: an element ax action (element_token → \
+-                accessibility rung) or an element px action (x,y → pixel rung off this \
+-                screenshot). capture_mode is deprecated and ignored.\n\n\
++                Fast mode: prefer element_token and run_steps. A usable UIA tree skips the \
++                screenshot by default. For canvas, layout checks or pixel actions always \
++                request include_screenshot:true and ground on the fresh image. \
++                capture_mode is deprecated and ignored.\n\n\
+                 The mirror image: pass `include_accessibility_tree:false` to SKIP the \
+                 UIA walk entirely and return just the screenshot plus window metadata \
+                 (window_bounds, app_name, window_title) — the capture-only path for a \
+@@ -353,14 +378,18 @@ impl Tool for GetWindowStateTool {
+                 "window_id":{"type":"integer","description":"HWND of the target window. Must belong to `pid`. Enumerate via `list_windows` or read from `launch_app`'s `windows` array."},
+                 "capture_mode": cua_driver_core::capture_mode::capture_mode_schema(),
+                 "include_accessibility_tree":{"type":"boolean","description":"Default true — walk the UIA tree and return it (per `tree_format`) alongside the screenshot. Set false to SKIP the UIA walk entirely and return just the screenshot plus window metadata (window_bounds, app_name, window_title) — the capture-only path for a live window preview / picture-in-picture. Mirrors include_screenshot. Setting BOTH include_accessibility_tree:false AND include_screenshot:false is an error (nothing to return)."},
+-                "include_screenshot":{"type":"boolean","description":"Default true — returns a grounding screenshot alongside the tree. Set false to skip the grab and return tree only (the cheap path for re-indexing before an element ax action)."},
++                "include_screenshot":{"type":"boolean","description":"Omit for automatic capture when the UIA tree is insufficient. True forces a fresh image for visual work. False requests only the tree."},
+                 "screenshot_out_file":{"type":"string","description":"When set, write the PNG to this file path instead of embedding base64 in the response. The structured output will contain `screenshot_file_path` instead."},
+                 "query":{"type":"string","description":"Optional case-insensitive substring; `a|b` matches either. Projects both tree_markdown and structured elements to matches plus ancestors while preserving original indices. Compare total_element_count with returned_element_count; elements_complete continues to describe the underlying unprojected walk. A query that matches nothing says `0 of N elements match`."},
+                 "max_elements":{"type":"integer","minimum":1,"description":"Cap on the total number of UIA nodes walked. Truncates depth-first; markdown and structured elements truncate together. Default 250, or the saved get_window_state.max_elements (5 000 with full_output:true); the response states when the tree was cut. Raise it to read further into a large window. With query it caps the rows that match instead (default 5 000): rows that do not match cost nothing, and timeout_ms bounds the search."},
+                 "max_depth":{"type":"integer","minimum":1,"description":"Cap on the UIA-tree walk depth. Anonymous Group/Pane/Custom wrappers (no name, value, automation id, help or action, such as Electron's nested divs) do not count toward it; the raw depth stays capped at 25. Omit for the default (25, or the saved get_window_state.max_depth on a read without query or full_output). Lower for deep menu / Electron trees."},
+                 "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
+                 "max_image_dimension":{"type":"integer","minimum":0,"description":"Per-call long-edge limit for the returned screenshot, in pixels (aspect ratio preserved). Explicit values override configured behavior; 0 returns native resolution. Omit to preserve the configured default."},
+-                "max_dimension":{"type":"integer","minimum":1,"description":"Legacy optional cap on the returned screenshot's long edge, in pixels (aspect ratio preserved). Applied on top of the configured max_image_dimension ceiling when max_image_dimension is omitted; the tighter wins."}
++                "max_dimension":{"type":"integer","minimum":1,"description":"Legacy optional cap on the returned screenshot's long edge, in pixels (aspect ratio preserved). Applied on top of the configured max_image_dimension ceiling when max_image_dimension is omitted; the tighter wins."},
++                "grid":{"type":"boolean","description":"Optional. When true, overlays a coordinate ruler grid onto the returned screenshot (1:1 aligned with click/drag pixel coordinates) and forces a fresh capture. Default false."},
++                "grid_step":{"type":"integer","minimum":25,"maximum":500,"description":"Optional grid spacing in pixels (25-500, default 100). Setting grid_step implies grid:true."},
++                "include_popups":{"type":"boolean","description":"Optional. When true, composites visible same-process floating popups (color pickers, context menus, dropdowns) onto the window screenshot and returns their metadata. Default false."},
++                "force_uia_refresh":{"type":"boolean","description":"Optional. Resets the per-window UIA circuit breaker and forces a fresh UIA walk even on custom-drawn windows. Default false."}
+             },"additionalProperties":false})),
+             // Swift annotation: idempotent: false (each call is a fresh snapshot).
+             read_only: true, destructive: false, idempotent: false, open_world: false,
+@@ -420,10 +449,18 @@ impl Tool for GetWindowStateTool {
+             window.height,
+         ));
+         let app_name = tokio::task::spawn_blocking(move || {
+-            crate::win32::list_processes()
+-                .into_iter()
+-                .find(|p| p.pid == pid)
+-                .map(|p| p.name)
++            // 已校验 HWND 归属，直接查询目标进程。仅在不可读时回退到进程表。
++            crate::history::process_executable_path(pid)
++                .and_then(|path| {
++                    path.file_name()
++                        .map(|name| name.to_string_lossy().into_owned())
++                })
++                .or_else(|| {
++                    crate::win32::list_processes()
++                        .into_iter()
++                        .find(|p| p.pid == pid)
++                        .map(|p| p.name)
++                })
+         })
+         .await
+         .ok()
+@@ -457,20 +494,13 @@ impl Tool for GetWindowStateTool {
+             }
+             .resolve()
+         };
+-        // `capture_mode` is DEPRECATED and ignored — get_window_state always
+-        // returns BOTH the UIA tree and a screenshot now, so the agent grounds on
+-        // both and cross-checks (the UIA tree lies often enough that a grounding
+-        // screenshot should always be present). The modality is chosen at action
+-        // time: an element ax action (element_index) or an element px action (x,y).
+-        // We don't read the arg; it stays in the schema only so old callers don't
+-        // trip additionalProperties:false.
++        // 兼容旧的 capture_mode 参数，实际截图决策在 UIA 遍历之后做。
+         let view = match cua_driver_core::window_state_view::ViewOptions::from_args(&args) {
+             Ok(view) => view,
+             Err(refusal) => return refusal,
+         };
+         let query = args.opt_str("query");
+         let session_id = args.opt_str("_session_id");
+-        let screenshot_out_file = args.opt_str("screenshot_out_file");
+         // `display_only` is the public form of the internal observation-only
+         // read: pixels for a preview, with no snapshot or capture change.
+         let observation_only = display_only
+@@ -487,14 +517,6 @@ impl Tool for GetWindowStateTool {
+             .unwrap_or(crate::uia::DEFAULT_MAX_DEPTH);
+         let timeout_ms = cua_driver_core::tool_schema::resolve_timeout_ms(args.get("timeout_ms"));
+ 
+-        // Always walk the UIA tree. The screenshot is returned by DEFAULT — the
+-        // grounding frame the agent cross-checks the (sometimes-lying) tree
+-        // against — but `include_screenshot:false` opts out of the grab entirely
+-        // (tree only: the cheap path for re-indexing before an element ax action).
+-        // `screenshot_out_file` still forces a capture to disk regardless. With
+-        // `screenshot_out_file` the bytes go to disk and the path is surfaced
+-        // instead of embedding base64; otherwise the base64 PNG is embedded.
+-        let include_screenshot = args.get("include_screenshot").and_then(|v| v.as_bool());
+         // `include_accessibility_tree` (default true) mirrors include_screenshot:
+         // set false to SKIP the UIA walk and return just the screenshot + window
+         // metadata (the capture-only / preview path).
+@@ -502,8 +524,7 @@ impl Tool for GetWindowStateTool {
+             .get("include_accessibility_tree")
+             .and_then(|v| v.as_bool())
+             != Some(false);
+-        let do_shot = include_screenshot != Some(false) || screenshot_out_file.is_some();
+-        if !do_tree && !do_shot {
++        if !do_tree && !needs_image(&args, false) {
+             return ToolResult::error(
+                 "Nothing to return: both include_accessibility_tree:false and \
+                  include_screenshot:false. Set at least one to true, or pass \
+@@ -513,13 +534,54 @@ impl Tool for GetWindowStateTool {
+ 
+         let state = self.state.clone();
+         let q = query.clone();
+-        let out_file = screenshot_out_file.clone();
++        let out_file = args.opt_str("screenshot_out_file");
++        let grid_step_arg = args.get("grid_step").and_then(Value::as_u64);
++        let draw_grid = args.get("grid").and_then(Value::as_bool).unwrap_or(false)
++            || grid_step_arg.is_some();
++        let grid_step = grid_step_arg.unwrap_or(100).clamp(25, 500) as u32;
++        let include_popups = args
++            .get("include_popups")
++            .and_then(Value::as_bool)
++            .unwrap_or(false);
++        let force_uia_refresh = args
++            .get("force_uia_refresh")
++            .and_then(Value::as_bool)
++            .unwrap_or(false);
++        if force_uia_refresh {
++            crate::uia_breaker::UiaCircuitBreaker::global().reset(hwnd);
++        }
++        // 自绘窗口连续 2 次 UIA 超时或空树后自动熔断：直接跳过无效 1 秒 UIA 等待，转入纯视觉+坐标模式。
++        let tripped_breaker = if do_tree && !force_uia_refresh {
++            crate::uia_breaker::UiaCircuitBreaker::global().check(hwnd)
++        } else {
++            None
++        };
++        let mut breaker_status = tripped_breaker.clone();
+         // The tree walk runs under `timeout_ms`. UIA's bulk BuildUpdatedCache
+         // cannot be interrupted (Chrome's provider can block indefinitely on
+         // property reads), so when the walk task itself outlives the budget
+         // the response carries an empty tree flagged `truncated` instead of an
+         // error, and the screenshot below still comes back.
+-        let tree_result = if do_tree {
++        let tree_result = if let Some(status) = &tripped_breaker {
++            let reason = status.reason.unwrap_or("uia_unusable");
++            let tree = crate::uia::UiaTreeResult {
++                tree_markdown: format!(
++                    "(UIA circuit breaker active for hwnd 0x{hwnd:x} after {} failed walks [{reason}]: \
++                     skipped UIA walk and switched to visual + pixel mode. Pass grid:true for coordinate \
++                     rulers, or force_uia_refresh:true to probe UIA again.)",
++                    status.consecutive_failures
++                ),
++                nodes: Vec::new(),
++                elements_complete: false,
++            };
++            let payload = crate::uia::snapshot::UiaSnapshot::from_nodes(
++                &mut [],
++                crate::uia::snapshot::SnapshotKind::Uia,
++            );
++            let walk = cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements)
++                .outcome();
++            Some((tree, payload, walk))
++        } else if do_tree {
+             let tree_task = tokio::task::spawn_blocking(move || {
+                 let mut budget =
+                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements);
+@@ -540,9 +602,39 @@ impl Tool for GetWindowStateTool {
+             let started = std::time::Instant::now();
+             let deadline = std::time::Duration::from_millis(timeout_ms) + UIA_WALK_BACKSTOP_GRACE;
+             match tokio::time::timeout(deadline, tree_task).await {
+-                Ok(Ok(tree)) => Some(tree),
++                Ok(Ok(tree)) => {
++                    // 按本次遍历结果更新窗口级 UIA 熔断器状态（无 query 过滤时判断全树有效性）。
++                    let actionable_count = tree
++                        .0
++                        .nodes
++                        .iter()
++                        .filter(|node| node.element_index.is_some())
++                        .count();
++                    let is_timeout = matches!(
++                        tree.2.stop,
++                        Some(cua_driver_core::walk_budget::WalkStop::Timeout)
++                    );
++                    if is_timeout {
++                        breaker_status = Some(
++                            crate::uia_breaker::UiaCircuitBreaker::global()
++                                .record_failure(hwnd, "uia_timeout"),
++                        );
++                    } else if actionable_count == 0 && query.is_none() {
++                        breaker_status = Some(
++                            crate::uia_breaker::UiaCircuitBreaker::global()
++                                .record_failure(hwnd, "empty_actionable_tree"),
++                        );
++                    } else if actionable_count > 0 {
++                        crate::uia_breaker::UiaCircuitBreaker::global().record_success(hwnd);
++                    }
++                    Some(tree)
++                }
+                 Ok(Err(e)) => return ToolResult::error(format!("UIA walk task panicked: {e}")),
+                 Err(_elapsed) => {
++                    breaker_status = Some(
++                        crate::uia_breaker::UiaCircuitBreaker::global()
++                            .record_failure(hwnd, "uia_timeout"),
++                    );
+                     let class = crate::input::delivery::read_class_name(hwnd);
+                     let walk = cua_driver_core::walk_budget::WalkOutcome::timed_out(
+                         timeout_ms,
+@@ -567,45 +659,55 @@ impl Tool for GetWindowStateTool {
+         } else {
+             None
+         };
+-        let blocking = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+-            // Capture screenshot AND any error message so the response can
+-            // surface *why* there's no image (the iconic-window guard from
+-            // #1973 / PR #1974 is the load-bearing case: minimized windows
+-            // legitimately can't be captured, and the caller needs to know
+-            // to call `bring_to_front` instead of retrying).
+-            // The previous `Err(_) => None` silently dropped the error and
+-            // upstream agents saw an empty response with no signal.
+-            let (screenshot, screenshot_err) = if do_shot {
+-                match crate::capture::screenshot_window_bytes(hwnd) {
+-                    Ok(raw) => {
+-                        let (native_w, native_h) = crate::capture::png_dimensions_pub(&raw)?;
+-                        let png = crate::capture::resize_png_if_needed(&raw, max_dim)?;
+-                        let (w, h) = crate::capture::png_dimensions_pub(&png)?;
+-                        // `screenshot_out_file` set (any mode) → write to disk and
+-                        // surface the path, never embed bytes. Otherwise (vision,
+-                        // no out_file) → embed base64.
+-                        if let Some(ref path) = out_file {
+-                            std::fs::write(path, &png)?;
+-                            (
+-                                Some((None, Some(path.clone()), w, h, native_w, native_h, png)),
+-                                None,
+-                            )
+-                        } else {
+-                            use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+-                            (
+-                                Some((Some(B64.encode(&png)), None, w, h, native_w, native_h, png)),
+-                                None,
+-                            )
+-                        }
++        // UIA 超时、截断、熔断、降级到 MSAA 或没有可操作控件时，保留视觉回退。
++        let reliable = tripped_breaker.is_none()
++            && tree_result.as_ref().is_some_and(|(tree, _, walk)| {
++                walk.stop.is_none()
++                    && tree.nodes.iter().any(|node| node.element_index.is_some())
++                    && !tree.nodes.iter().any(|node| node.msaa_role.is_some())
++            });
++        let do_shot = needs_image(&args, reliable);
++        let capture = move || -> anyhow::Result<_> {
++            let mut popups_meta: Vec<Value> = Vec::new();
++            let (screenshot, screenshot_err) = match crate::capture::screenshot_window_bytes(hwnd) {
++                Ok(raw) => {
++                    let raw = if include_popups {
++                        let (merged, popups) =
++                            crate::capture::composite_owned_popups_onto_png(raw, pid, hwnd);
++                        popups_meta = popups;
++                        merged
++                    } else {
++                        raw
++                    };
++                    let (native_w, native_h) = crate::capture::png_dimensions_pub(&raw)?;
++                    let resized = crate::capture::resize_png_if_needed(&raw, max_dim)?;
++                    // 网格必须画在缩放后的最终像素图上，确保标尺数字与 click/drag 坐标 1:1 对应。
++                    let png = if draw_grid {
++                        crate::capture::overlay_coordinate_grid_png(&resized, grid_step)?
++                    } else {
++                        resized
++                    };
++                    let (w, h) = crate::capture::png_dimensions_pub(&png)?;
++                    if let Some(ref path) = out_file {
++                        std::fs::write(path, &png)?;
++                        (
++                            Some((None, Some(path.clone()), w, h, native_w, native_h, png)),
++                            None,
++                        )
++                    } else {
++                        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
++                        (
++                            Some((Some(B64.encode(&png)), None, w, h, native_w, native_h, png)),
++                            None,
++                        )
+                     }
+-                    Err(e) => (None, Some(format!("{e}"))),
+                 }
+-            } else {
+-                (None, None)
++                Err(e) => (None, Some(format!("{e}"))),
+             };
+-            Ok((screenshot, screenshot_err))
+-        });
+-        let result: anyhow::Result<_> =
++            Ok((screenshot, screenshot_err, popups_meta))
++        };
++        let result: anyhow::Result<_> = if do_shot {
++            let blocking = tokio::task::spawn_blocking(capture);
+             match tokio::time::timeout(UIA_SCREENSHOT_TIMEOUT, blocking).await {
+                 Ok(join_result) => join_result
+                     .map_err(|e| anyhow::anyhow!("task panic: {e}"))
+@@ -616,15 +718,40 @@ impl Tool for GetWindowStateTool {
+                         "window capture did not finish within {}s",
+                         UIA_SCREENSHOT_TIMEOUT.as_secs()
+                     )),
++                    Vec::new(),
+                 )),
+-            };
+-        let result =
+-            result.map(|(screenshot, screenshot_err)| (tree_result, screenshot, screenshot_err));
++            }
++        } else {
++            Ok((None, None, Vec::new()))
++        };
++        let result = result.map(|(screenshot, screenshot_err, popups_meta)| {
++            (tree_result, screenshot, screenshot_err, popups_meta)
++        });
+ 
+         match result {
+-            Ok((tree_opt, screenshot_opt, screenshot_err)) => {
++            Ok((tree_opt, screenshot_opt, screenshot_err, popups_meta)) => {
+                 let mut content = Vec::new();
+                 let mut structured = json!({ "window_id": hwnd, "pid": pid });
++                if let Some(status) = &breaker_status {
++                    structured["uia_circuit_breaker"] = json!({
++                        "tripped": status.tripped,
++                        "consecutive_failures": status.consecutive_failures,
++                        "reason": status.reason,
++                    });
++                }
++                if draw_grid {
++                    if let Some((_, _, w, h, _, _, _)) = &screenshot_opt {
++                        structured["coordinate_grid"] = json!({
++                            "enabled": true,
++                            "step": grid_step,
++                            "width": w,
++                            "height": h,
++                        });
++                    }
++                }
++                if !popups_meta.is_empty() {
++                    structured["popups"] = json!(popups_meta);
++                }
+                 let screenshot_scale = screenshot_opt
+                     .as_ref()
+                     .map(|(_, _, w, _, native_w, _, _)| *native_w as f64 / *w as f64);
+@@ -653,7 +780,6 @@ impl Tool for GetWindowStateTool {
+                     // native walk cannot prove absence in that projection.
+                     structured["elements_complete"] =
+                         json!(tr.elements_complete && !observation_only);
+-                    structured["tree_markdown"] = json!(tr.tree_markdown);
+                     walk.apply(&mut structured);
+ 
+                     let (snapshot_id, replaced) = (!observation_only)
+@@ -686,6 +812,7 @@ impl Tool for GetWindowStateTool {
+                         query.as_deref(),
+                         &tr.tree_markdown,
+                     );
++                    structured["tree_markdown"] = Value::String(tr.tree_markdown);
+                     // Screenshot pixels: the capture's top-left is the DWM
+                     // bitmap origin (the inverse of the pixel tools'
+                     // `bitmap_to_screen`), downsized by delivered/native.
+@@ -702,7 +829,7 @@ impl Tool for GetWindowStateTool {
+                     };
+                     structured["total_element_count"] = json!(count);
+                     structured["returned_element_count"] = json!(elements.len());
+-                    structured["elements"] = json!(elements);
++                    structured["elements"] = Value::Array(elements);
+                     cua_driver_core::element_query::publish_observations(
+                         &mut structured,
+                         build_observations(&tr.nodes),
+@@ -904,7 +1031,7 @@ impl Tool for GetWindowStateTool {
+ 
+                 cua_driver_core::window_inspection::mark_browser_chrome_capture_coverage(
+                     &mut structured,
+-                    is_standalone_chromium_browser_process(pid).then_some(
++                    app_name.as_deref().is_some_and(is_chromium_browser_target).then_some(
+                         cua_driver_core::window_inspection::BrowserChromeCaptureCoverage::NotObservable,
+                     ),
+                 );
+@@ -955,18 +1082,30 @@ impl Tool for GetWindowStateTool {
+     }
+ }
+ 
+-fn is_standalone_chromium_browser_process(pid: u32) -> bool {
+-    crate::win32::list_processes()
+-        .into_iter()
+-        .find(|process| process.pid == pid)
+-        .is_some_and(|process| is_chromium_browser_target(&process.name))
+-}
+-
+ #[cfg(test)]
+ mod display_only_tests {
+     use super::{GetWindowStateTool, ToolState};
+     use cua_driver_core::tool::Tool;
+ 
++    /// 验证自动截图不会吞掉显式图像请求或把纯控件查询变成截图。
++    #[test]
++    fn fast_capture_honors_overrides() {
++        use super::needs_image;
++        use serde_json::json;
++        assert!(!needs_image(&json!({}), true));
++        assert!(needs_image(&json!({}), false));
++        assert!(needs_image(&json!({"include_screenshot": true}), true));
++        assert!(!needs_image(&json!({"include_screenshot": false}), false));
++        assert!(needs_image(
++            &json!({"include_accessibility_tree": false}),
++            true
++        ));
++        assert!(needs_image(&json!({"max_image_dimension": 900}), true));
++        assert!(needs_image(
++            &json!({"include_screenshot": false, "screenshot_out_file": "capture.png"}),
++            true
++        ));
++    }
+     // T3 Code feature-detects the preview mode from this schema property.
+     #[test]
+     fn display_only_is_advertised() {
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs
 index 78ce893..1aadcd9 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs
@@ -311,300 +2707,584 @@ index 78ce893..1aadcd9 100644
          return;
      }
      crate::overlay::animate_cursor_to_target(key.to_owned(), sx, sy, target).await;
-diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs
-index 8840d9b..45962a8 100644
---- a/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs
-+++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs
-@@ -257,6 +257,26 @@ const UIA_WALK_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_m
- /// Deadline for the window capture, separate from the walk budget.
- const UIA_SCREENSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
-
-+/// 快速版优先使用可操作的原生控件。明确的图像参数或不可靠的控件树需要新图；
-+/// 绝不复用旧像素，也不覆盖调用方的显式禁用（指定输出文件仍遵循上游语义）。
-+fn needs_image(args: &Value, reliable_controls: bool) -> bool {
-+    if args
-+        .get("screenshot_out_file")
-+        .and_then(Value::as_str)
-+        .is_some()
-+    {
-+        return true;
-+    }
-+    args.get("include_screenshot")
-+        .and_then(Value::as_bool)
-+        .unwrap_or_else(|| {
-+            !reliable_controls
-+                || args.get("max_image_dimension").is_some()
-+                || args.get("max_dimension").is_some()
-+                || args.get("include_accessibility_tree") == Some(&Value::Bool(false))
-+        })
-+}
-+
- #[async_trait]
- impl Tool for GetWindowStateTool {
-     fn def(&self) -> &ToolDef {
-@@ -309,11 +329,10 @@ impl Tool for GetWindowStateTool {
-                 unprojected walked snapshot; `returned_element_count` reports the projection. \
-                 `elements_complete` describes the underlying walk and is unaffected by query \
-                 projection.\n\n\
--                Always returns BOTH the element tree AND a screenshot — ground on both \
--                and cross-check (the tree lies on some surfaces). Choose the modality at \
--                ACTION time: an element ax action (element_token → \
--                accessibility rung) or an element px action (x,y → pixel rung off this \
--                screenshot). capture_mode is deprecated and ignored.\n\n\
-+                Fast mode: prefer element_token and run_steps. A usable UIA tree skips the \
-+                screenshot by default. For canvas, layout checks or pixel actions always \
-+                request include_screenshot:true and ground on the fresh image. \
-+                capture_mode is deprecated and ignored.\n\n\
-                 The mirror image: pass `include_accessibility_tree:false` to SKIP the \
-                 UIA walk entirely and return just the screenshot plus window metadata \
-                 (window_bounds, app_name, window_title) — the capture-only path for a \
-@@ -353,7 +372,7 @@ impl Tool for GetWindowStateTool {
-                 "window_id":{"type":"integer","description":"HWND of the target window. Must belong to `pid`. Enumerate via `list_windows` or read from `launch_app`'s `windows` array."},
-                 "capture_mode": cua_driver_core::capture_mode::capture_mode_schema(),
-                 "include_accessibility_tree":{"type":"boolean","description":"Default true — walk the UIA tree and return it (per `tree_format`) alongside the screenshot. Set false to SKIP the UIA walk entirely and return just the screenshot plus window metadata (window_bounds, app_name, window_title) — the capture-only path for a live window preview / picture-in-picture. Mirrors include_screenshot. Setting BOTH include_accessibility_tree:false AND include_screenshot:false is an error (nothing to return)."},
--                "include_screenshot":{"type":"boolean","description":"Default true — returns a grounding screenshot alongside the tree. Set false to skip the grab and return tree only (the cheap path for re-indexing before an element ax action)."},
-+                "include_screenshot":{"type":"boolean","description":"Omit for automatic capture when the UIA tree is insufficient. True forces a fresh image for visual work. False requests only the tree."},
-                 "screenshot_out_file":{"type":"string","description":"When set, write the PNG to this file path instead of embedding base64 in the response. The structured output will contain `screenshot_file_path` instead."},
-                 "query":{"type":"string","description":"Optional case-insensitive substring; `a|b` matches either. Projects both tree_markdown and structured elements to matches plus ancestors while preserving original indices. Compare total_element_count with returned_element_count; elements_complete continues to describe the underlying unprojected walk. A query that matches nothing says `0 of N elements match`."},
-                 "max_elements":{"type":"integer","minimum":1,"description":"Cap on the total number of UIA nodes walked. Truncates depth-first; markdown and structured elements truncate together. Default 250, or the saved get_window_state.max_elements (5 000 with full_output:true); the response states when the tree was cut. Raise it to read further into a large window. With query it caps the rows that match instead (default 5 000): rows that do not match cost nothing, and timeout_ms bounds the search."},
-@@ -420,10 +439,18 @@ impl Tool for GetWindowStateTool {
-             window.height,
-         ));
-         let app_name = tokio::task::spawn_blocking(move || {
--            crate::win32::list_processes()
--                .into_iter()
--                .find(|p| p.pid == pid)
--                .map(|p| p.name)
-+            // 已校验 HWND 归属，直接查询目标进程。仅在不可读时回退到进程表。
-+            crate::history::process_executable_path(pid)
-+                .and_then(|path| {
-+                    path.file_name()
-+                        .map(|name| name.to_string_lossy().into_owned())
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/list_windows.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/list_windows.rs
+index 2b12c55..f9e3857 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/list_windows.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/list_windows.rs
+@@ -33,16 +33,11 @@ impl Tool for ListWindowsTool {
+                 have a visible window right now?\", \"which of this pid's windows is the main \
+                 one?\".\n\n\
+                 Per-record fields: window_id (HWND), pid + app_name, title, \
+-                bounds {x, y, width, height}, layer (always 0), z_index (integer or null; higher \
+-                values are closer to the front; null means stacking order is unavailable and \
+-                callers must not infer one), is_on_screen, minimized. To select a frontmost \
+-                candidate, take the maximum integer z_index; if every value is null, use an \
+-                explicit fallback instead of relying on array order. The macOS-specific \
+-                on_current_space / space_ids fields are \
+-                omitted on Windows; current_space_id is null.\n\n\
++                bounds {x, y, width, height}, layer (always 0), z_index (integer; higher \
++                values are closer to the front), is_on_screen, minimized.\n\n\
+                 Inputs: pid (optional pid filter), app (app-name filter), on_screen_only (bool, \
+-                default false). Filter with app or pid: an unfiltered call lists every window. \
+-                The driver's own overlay is omitted.".into(),
++                default false). Filter with app or pid: an unfiltered call lists every visible \
++                top-level window (tiny hidden helper windows and the driver overlay are omitted).".into(),
+             input_schema: json!({"type":"object","properties":{
+                 "pid":{"type":"integer","description":"Optional pid filter. When set, only this pid's windows are returned."},
+                 "app":{"type":"string","description":cua_driver_core::tool_args::LIST_WINDOWS_APP_FILTER_DESCRIPTION},
+@@ -135,11 +130,8 @@ impl Tool for ListWindowsTool {
+             .iter()
+             .filter(|r| r["is_on_screen"].as_bool().unwrap_or(false))
+             .count();
+-        // Swift text format 1:1 — append the SPI-unavailable note since
+-        // Windows has no equivalent of macOS Spaces.
+         let header = format!(
+-            "✅ Found {total} window(s) across {pid_count} app(s); {on_screen} on-screen. \
+-             (SkyLight Space SPIs unavailable — on_current_space / space_ids omitted.)"
++            "✅ Found {total} window(s) across {pid_count} app(s); {on_screen} on-screen."
+         );
+         let mut lines = vec![header];
+         if let Some(warning) = missing_pid_warning {
+@@ -165,23 +157,24 @@ impl Tool for ListWindowsTool {
+             ));
+         }
+ 
+-        // Legacy alias: keep the old flat fields under each record for any
+-        // pre-existing Rust callers, but they read from the same source.
+-        let legacy_windows: Vec<serde_json::Value> = windows
+-            .iter()
+-            .map(|w| {
+-                json!({
+-                    "window_id": w.hwnd, "pid": w.pid, "title": w.title,
+-                    "x": w.x, "y": w.y, "width": w.width, "height": w.height,
+-                    "is_on_screen": w.is_on_screen, "minimized": w.minimized,
+-                })
+-            })
+-            .collect();
+-        let structured = json!({
++        // 默认移除冗余的 `_legacy_windows` 避免结果体积翻倍；如旧调用方需要可通过环境变量开启。
++        let mut structured = json!({
+             "windows":          records,
+-            "current_space_id": serde_json::Value::Null,  // Windows has no Spaces
+-            "_legacy_windows":  legacy_windows,
++            "current_space_id": serde_json::Value::Null,
+         });
++        if std::env::var("CUA_DRIVER_INCLUDE_LEGACY_WINDOWS").as_deref() == Ok("1") {
++            let legacy_windows: Vec<serde_json::Value> = windows
++                .iter()
++                .map(|w| {
++                    json!({
++                        "window_id": w.hwnd, "pid": w.pid, "title": w.title,
++                        "x": w.x, "y": w.y, "width": w.width, "height": w.height,
++                        "is_on_screen": w.is_on_screen, "minimized": w.minimized,
++                    })
 +                })
-+                .or_else(|| {
-+                    crate::win32::list_processes()
-+                        .into_iter()
-+                        .find(|p| p.pid == pid)
-+                        .map(|p| p.name)
-+                })
-         })
-         .await
-         .ok()
-@@ -457,20 +484,13 @@ impl Tool for GetWindowStateTool {
-             }
-             .resolve()
-         };
--        // `capture_mode` is DEPRECATED and ignored — get_window_state always
--        // returns BOTH the UIA tree and a screenshot now, so the agent grounds on
--        // both and cross-checks (the UIA tree lies often enough that a grounding
--        // screenshot should always be present). The modality is chosen at action
--        // time: an element ax action (element_index) or an element px action (x,y).
--        // We don't read the arg; it stays in the schema only so old callers don't
--        // trip additionalProperties:false.
-+        // 兼容旧的 capture_mode 参数，实际截图决策在 UIA 遍历之后做。
-         let view = match cua_driver_core::window_state_view::ViewOptions::from_args(&args) {
-             Ok(view) => view,
-             Err(refusal) => return refusal,
-         };
-         let query = args.opt_str("query");
-         let session_id = args.opt_str("_session_id");
--        let screenshot_out_file = args.opt_str("screenshot_out_file");
-         // `display_only` is the public form of the internal observation-only
-         // read: pixels for a preview, with no snapshot or capture change.
-         let observation_only = display_only
-@@ -487,14 +507,6 @@ impl Tool for GetWindowStateTool {
-             .unwrap_or(crate::uia::DEFAULT_MAX_DEPTH);
-         let timeout_ms = cua_driver_core::tool_schema::resolve_timeout_ms(args.get("timeout_ms"));
-
--        // Always walk the UIA tree. The screenshot is returned by DEFAULT — the
--        // grounding frame the agent cross-checks the (sometimes-lying) tree
--        // against — but `include_screenshot:false` opts out of the grab entirely
--        // (tree only: the cheap path for re-indexing before an element ax action).
--        // `screenshot_out_file` still forces a capture to disk regardless. With
--        // `screenshot_out_file` the bytes go to disk and the path is surfaced
--        // instead of embedding base64; otherwise the base64 PNG is embedded.
--        let include_screenshot = args.get("include_screenshot").and_then(|v| v.as_bool());
-         // `include_accessibility_tree` (default true) mirrors include_screenshot:
-         // set false to SKIP the UIA walk and return just the screenshot + window
-         // metadata (the capture-only / preview path).
-@@ -502,8 +514,7 @@ impl Tool for GetWindowStateTool {
-             .get("include_accessibility_tree")
-             .and_then(|v| v.as_bool())
-             != Some(false);
--        let do_shot = include_screenshot != Some(false) || screenshot_out_file.is_some();
--        if !do_tree && !do_shot {
-+        if !do_tree && !needs_image(&args, false) {
-             return ToolResult::error(
-                 "Nothing to return: both include_accessibility_tree:false and \
-                  include_screenshot:false. Set at least one to true, or pass \
-@@ -513,7 +524,7 @@ impl Tool for GetWindowStateTool {
-
-         let state = self.state.clone();
-         let q = query.clone();
--        let out_file = screenshot_out_file.clone();
-+        let out_file = args.opt_str("screenshot_out_file");
-         // The tree walk runs under `timeout_ms`. UIA's bulk BuildUpdatedCache
-         // cannot be interrupted (Chrome's provider can block indefinitely on
-         // property reads), so when the walk task itself outlives the budget
-@@ -567,7 +578,14 @@ impl Tool for GetWindowStateTool {
-         } else {
-             None
-         };
--        let blocking = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-+        // UIA 超时、截断、降级到 MSAA 或没有可操作控件时，保留视觉回退。
-+        let reliable = tree_result.as_ref().is_some_and(|(tree, _, walk)| {
-+            walk.stop.is_none()
-+                && tree.nodes.iter().any(|node| node.element_index.is_some())
-+                && !tree.nodes.iter().any(|node| node.msaa_role.is_some())
-+        });
-+        let do_shot = needs_image(&args, reliable);
-+        let capture = move || -> anyhow::Result<_> {
-             // Capture screenshot AND any error message so the response can
-             // surface *why* there's no image (the iconic-window guard from
-             // #1973 / PR #1974 is the load-bearing case: minimized windows
-@@ -575,37 +593,34 @@ impl Tool for GetWindowStateTool {
-             // to call `bring_to_front` instead of retrying).
-             // The previous `Err(_) => None` silently dropped the error and
-             // upstream agents saw an empty response with no signal.
--            let (screenshot, screenshot_err) = if do_shot {
--                match crate::capture::screenshot_window_bytes(hwnd) {
--                    Ok(raw) => {
--                        let (native_w, native_h) = crate::capture::png_dimensions_pub(&raw)?;
--                        let png = crate::capture::resize_png_if_needed(&raw, max_dim)?;
--                        let (w, h) = crate::capture::png_dimensions_pub(&png)?;
--                        // `screenshot_out_file` set (any mode) → write to disk and
--                        // surface the path, never embed bytes. Otherwise (vision,
--                        // no out_file) → embed base64.
--                        if let Some(ref path) = out_file {
--                            std::fs::write(path, &png)?;
--                            (
--                                Some((None, Some(path.clone()), w, h, native_w, native_h, png)),
--                                None,
--                            )
--                        } else {
--                            use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
--                            (
--                                Some((Some(B64.encode(&png)), None, w, h, native_w, native_h, png)),
--                                None,
--                            )
--                        }
-+            let (screenshot, screenshot_err) = match crate::capture::screenshot_window_bytes(hwnd) {
-+                Ok(raw) => {
-+                    let (native_w, native_h) = crate::capture::png_dimensions_pub(&raw)?;
-+                    let png = crate::capture::resize_png_if_needed(&raw, max_dim)?;
-+                    let (w, h) = crate::capture::png_dimensions_pub(&png)?;
-+                    // `screenshot_out_file` set (any mode) → write to disk and
-+                    // surface the path, never embed bytes. Otherwise (vision,
-+                    // no out_file) → embed base64.
-+                    if let Some(ref path) = out_file {
-+                        std::fs::write(path, &png)?;
-+                        (
-+                            Some((None, Some(path.clone()), w, h, native_w, native_h, png)),
-+                            None,
-+                        )
-+                    } else {
-+                        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-+                        (
-+                            Some((Some(B64.encode(&png)), None, w, h, native_w, native_h, png)),
-+                            None,
-+                        )
-                     }
--                    Err(e) => (None, Some(format!("{e}"))),
-                 }
--            } else {
--                (None, None)
-+                Err(e) => (None, Some(format!("{e}"))),
-             };
-             Ok((screenshot, screenshot_err))
--        });
--        let result: anyhow::Result<_> =
-+        };
-+        let result: anyhow::Result<_> = if do_shot {
-+            let blocking = tokio::task::spawn_blocking(capture);
-             match tokio::time::timeout(UIA_SCREENSHOT_TIMEOUT, blocking).await {
-                 Ok(join_result) => join_result
-                     .map_err(|e| anyhow::anyhow!("task panic: {e}"))
-@@ -617,7 +632,10 @@ impl Tool for GetWindowStateTool {
-                         UIA_SCREENSHOT_TIMEOUT.as_secs()
-                     )),
-                 )),
--            };
-+            }
-+        } else {
-+            Ok((None, None))
-+        };
-         let result =
-             result.map(|(screenshot, screenshot_err)| (tree_result, screenshot, screenshot_err));
-
-@@ -653,7 +671,6 @@ impl Tool for GetWindowStateTool {
-                     // native walk cannot prove absence in that projection.
-                     structured["elements_complete"] =
-                         json!(tr.elements_complete && !observation_only);
--                    structured["tree_markdown"] = json!(tr.tree_markdown);
-                     walk.apply(&mut structured);
-
-                     let (snapshot_id, replaced) = (!observation_only)
-@@ -686,6 +703,7 @@ impl Tool for GetWindowStateTool {
-                         query.as_deref(),
-                         &tr.tree_markdown,
-                     );
-+                    structured["tree_markdown"] = Value::String(tr.tree_markdown);
-                     // Screenshot pixels: the capture's top-left is the DWM
-                     // bitmap origin (the inverse of the pixel tools'
-                     // `bitmap_to_screen`), downsized by delivered/native.
-@@ -702,7 +720,7 @@ impl Tool for GetWindowStateTool {
-                     };
-                     structured["total_element_count"] = json!(count);
-                     structured["returned_element_count"] = json!(elements.len());
--                    structured["elements"] = json!(elements);
-+                    structured["elements"] = Value::Array(elements);
-                     cua_driver_core::element_query::publish_observations(
-                         &mut structured,
-                         build_observations(&tr.nodes),
-@@ -904,7 +922,7 @@ impl Tool for GetWindowStateTool {
-
-                 cua_driver_core::window_inspection::mark_browser_chrome_capture_coverage(
-                     &mut structured,
--                    is_standalone_chromium_browser_process(pid).then_some(
-+                    app_name.as_deref().is_some_and(is_chromium_browser_target).then_some(
-                         cua_driver_core::window_inspection::BrowserChromeCaptureCoverage::NotObservable,
-                     ),
-                 );
-@@ -955,18 +973,30 @@ impl Tool for GetWindowStateTool {
++                .collect();
++            structured["_legacy_windows"] = json!(legacy_windows);
++        }
+         ToolResult::text(lines.join("\n")).with_structured(structured)
      }
  }
-
--fn is_standalone_chromium_browser_process(pid: u32) -> bool {
--    crate::win32::list_processes()
--        .into_iter()
--        .find(|process| process.pid == pid)
--        .is_some_and(|process| is_chromium_browser_target(&process.name))
--}
--
- #[cfg(test)]
- mod display_only_tests {
-     use super::{GetWindowStateTool, ToolState};
-     use cua_driver_core::tool::Tool;
-
-+    /// 验证自动截图不会吞掉显式图像请求或把纯控件查询变成截图。
-+    #[test]
-+    fn fast_capture_honors_overrides() {
-+        use super::needs_image;
-+        use serde_json::json;
-+        assert!(!needs_image(&json!({}), true));
-+        assert!(needs_image(&json!({}), false));
-+        assert!(needs_image(&json!({"include_screenshot": true}), true));
-+        assert!(!needs_image(&json!({"include_screenshot": false}), false));
-+        assert!(needs_image(
-+            &json!({"include_accessibility_tree": false}),
-+            true
-+        ));
-+        assert!(needs_image(&json!({"max_image_dimension": 900}), true));
-+        assert!(needs_image(
-+            &json!({"include_screenshot": false, "screenshot_out_file": "capture.png"}),
-+            true
-+        ));
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/uia/mod.rs b/libs/cua-driver/rust/crates/platform-windows/src/uia/mod.rs
+index 5b5efbe..3d1ae0e 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/uia/mod.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/uia/mod.rs
+@@ -26,15 +26,17 @@ use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4};
+ use windows::Win32::UI::Accessibility::{
+     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+     IUIAutomationElementArray, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, ToggleState_Off, ToggleState_On,
++    IUIAutomationRangeValuePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
++    IUIAutomationValuePattern, ToggleState_Off, ToggleState_On,
+     TreeScope, TreeScope_Children, TreeScope_Element, TreeScope_Subtree,
+     UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+     UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
+     UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+-    UIA_NamePropertyId, UIA_ProcessIdPropertyId, UIA_RangeValuePatternId, UIA_ScrollPatternId,
++    UIA_NamePropertyId, UIA_ProcessIdPropertyId, UIA_RangeValueIsReadOnlyPropertyId,
++    UIA_RangeValuePatternId, UIA_ScrollPatternId,
+     UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_TextPatternId,
+-    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
+-    UIA_ValueValuePropertyId,
++    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValueIsReadOnlyPropertyId,
++    UIA_ValuePatternId, UIA_ValueValuePropertyId,
+ };
+ 
+ pub mod fg_bypass;
+@@ -800,6 +802,8 @@ unsafe fn node_cache_request(
+         UIA_ControlTypePropertyId,
+         UIA_NamePropertyId,
+         UIA_ValueValuePropertyId,
++        UIA_ValueIsReadOnlyPropertyId,
++        UIA_RangeValueIsReadOnlyPropertyId,
+         UIA_AutomationIdPropertyId,
+         UIA_HelpTextPropertyId,
+         UIA_IsEnabledPropertyId,
+@@ -1188,15 +1192,46 @@ fn detect_cached_actions(element: &IUIAutomationElement, control_type: &str) ->
+         {
+             actions.push("expand".into());
+         }
+-        if element.GetCachedPattern(UIA_ValuePatternId).is_ok() {
+-            actions.push("set_value".into());
+-        }
+-        // RangeValuePattern is exposed by Sliders, ProgressBars, and other
+-        // numeric-range controls. Without this entry the slider parent
+-        // gets actions=[] → marked non-actionable → no `[N]` index in the
+-        // flat tree, making the slider unaddressable by AutomationId.
+-        if element.GetCachedPattern(UIA_RangeValuePatternId).is_ok() {
+-            actions.push("set_value".into());
++        // 纯展示型静态控件与只读 Value/RangeValue 控件绝不标为可 set_value。
++        let non_editable_display_role = matches!(
++            control_type,
++            "Text"
++                | "StatusBar"
++                | "Group"
++                | "Pane"
++                | "Separator"
++                | "Image"
++                | "Header"
++                | "HeaderItem"
++                | "TitleBar"
++                | "ToolBar"
++                | "Window"
++                | "ProgressBar"
++                | "ToolTip"
++        );
++        if !non_editable_display_role {
++            if let Ok(pat) = element.GetCachedPattern(UIA_ValuePatternId) {
++                let is_read_only = pat
++                    .cast::<IUIAutomationValuePattern>()
++                    .ok()
++                    .and_then(|vp| vp.CachedIsReadOnly().ok())
++                    .map(|b| b.as_bool())
++                    .unwrap_or(false);
++                if !is_read_only {
++                    actions.push("set_value".into());
++                }
++            }
++            if let Ok(pat) = element.GetCachedPattern(UIA_RangeValuePatternId) {
++                let is_read_only = pat
++                    .cast::<IUIAutomationRangeValuePattern>()
++                    .ok()
++                    .and_then(|rp| rp.CachedIsReadOnly().ok())
++                    .map(|b| b.as_bool())
++                    .unwrap_or(false);
++                if !is_read_only && !actions.iter().any(|a| a == "set_value") {
++                    actions.push("set_value".into());
++                }
++            }
+         }
+         if element.GetCachedPattern(UIA_TextPatternId).is_ok() {
+             actions.push("text".into());
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/uia_breaker.rs b/libs/cua-driver/rust/crates/platform-windows/src/uia_breaker.rs
+new file mode 100644
+index 0000000..23661ed
+--- /dev/null
++++ b/libs/cua-driver/rust/crates/platform-windows/src/uia_breaker.rs
+@@ -0,0 +1,159 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 Cua AI, Inc.
++
++//! 自绘软件 UIA 控件树自动熔断器模块（UIA Circuit Breaker）
++//!
++//! 针对 Axure RP、Figma、游戏画布等自绘窗口：
++//! UIA 遍历要么反复触发 1 秒超时，要么返回空壳控件树。
++//! 本模块按 `hwnd` 记录连续失败次数；连续达到阈值（默认 2 次）后自动熔断，
++//! 后续读取与录屏直接跳过无效 UIA 遍历并切换为纯视觉+坐标模式；
++//! 调用方传入 `force_uia_refresh: true` 时可立即复位重探。
++
++use std::collections::HashMap;
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++/// 触发自动熔断所需的连续失败次数阈值。
++pub const DEFAULT_FAILURE_THRESHOLD: u32 = 2;
++
++/// 单个窗口缓存的最大生命周期，避免 HWND 句柄长期复用导致误判。
++const ENTRY_TTL: Duration = Duration::from_secs(30 * 60);
++
++/// 熔断器对外暴露的窗口健康状态快照。
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct BreakerStatus {
++    /// 是否已触发熔断（true 表示跳过 UIA 直接走纯视觉模式）
++    pub tripped: bool,
++    /// 当前连续失败次数
++    pub consecutive_failures: u32,
++    /// 最近一次失败或熔断原因（如 `uia_timeout`、`empty_actionable_tree`）
++    pub reason: Option<&'static str>,
++}
++
++/// 内部按 HWND 维护的健康记录。
++#[derive(Clone, Debug)]
++struct WindowUiaHealth {
++    consecutive_failures: u32,
++    tripped: bool,
++    reason: Option<&'static str>,
++    updated_at: Instant,
++}
++
++/// 可复用的 UIA 熔断表对象（生产环境用全局单例，单测可独立构造）。
++pub struct UiaCircuitBreaker {
++    threshold: u32,
++    entries: Mutex<HashMap<u64, WindowUiaHealth>>,
++}
++
++impl UiaCircuitBreaker {
++    /// 创建带自定义阈值的熔断器实例。
++    pub fn new(threshold: u32) -> Self {
++        Self {
++            threshold: threshold.max(1),
++            entries: Mutex::new(HashMap::new()),
++        }
 +    }
-     // T3 Code feature-detects the preview mode from this schema property.
-     #[test]
-     fn display_only_is_advertised() {
++
++    /// 获取进程级全局 UIA 熔断器。
++    pub fn global() -> &'static Self {
++        static GLOBAL: OnceLock<UiaCircuitBreaker> = OnceLock::new();
++        GLOBAL.get_or_init(|| UiaCircuitBreaker::new(DEFAULT_FAILURE_THRESHOLD))
++    }
++
++    /// 查询窗口当前是否处于熔断状态；若记录过期则自动清理。
++    pub fn check(&self, hwnd: u64) -> Option<BreakerStatus> {
++        let mut map = self
++            .entries
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner());
++        let now = Instant::now();
++        if let Some(entry) = map.get(&hwnd) {
++            if now.duration_since(entry.updated_at) > ENTRY_TTL {
++                map.remove(&hwnd);
++                return None;
++            }
++            if entry.tripped {
++                return Some(BreakerStatus {
++                    tripped: true,
++                    consecutive_failures: entry.consecutive_failures,
++                    reason: entry.reason,
++                });
++            }
++        }
++        None
++    }
++
++    /// 记录一次成功的有效 UIA 遍历，立即清零连续失败计数并解除熔断。
++    pub fn record_success(&self, hwnd: u64) {
++        let mut map = self
++            .entries
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner());
++        map.remove(&hwnd);
++    }
++
++    /// 记录一次无效或超时的 UIA 遍历；达到连续失败阈值后触发熔断并返回最新状态。
++    pub fn record_failure(&self, hwnd: u64, reason: &'static str) -> BreakerStatus {
++        let mut map = self
++            .entries
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner());
++        let now = Instant::now();
++        let entry = map.entry(hwnd).or_insert_with(|| WindowUiaHealth {
++            consecutive_failures: 0,
++            tripped: false,
++            reason: None,
++            updated_at: now,
++        });
++        if now.duration_since(entry.updated_at) > ENTRY_TTL {
++            entry.consecutive_failures = 0;
++            entry.tripped = false;
++        }
++        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
++        entry.reason = Some(reason);
++        entry.updated_at = now;
++        if entry.consecutive_failures >= self.threshold {
++            entry.tripped = true;
++        }
++        BreakerStatus {
++            tripped: entry.tripped,
++            consecutive_failures: entry.consecutive_failures,
++            reason: entry.reason,
++        }
++    }
++
++    /// 手动重置指定窗口的熔断状态（用于 `force_uia_refresh: true` 强制重新探测）。
++    pub fn reset(&self, hwnd: u64) {
++        self.record_success(hwnd);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// 验证连续 2 次超时或空树后触发熔断，单次失败不误熔断，reset 后可恢复探测。
++    #[test]
++    fn trips_after_two_consecutive_failures_and_resets_cleanly() {
++        let breaker = UiaCircuitBreaker::new(2);
++        let hwnd = 0x12345u64;
++
++        assert!(breaker.check(hwnd).is_none());
++
++        let first = breaker.record_failure(hwnd, "uia_timeout");
++        assert!(!first.tripped);
++        assert_eq!(first.consecutive_failures, 1);
++        assert!(breaker.check(hwnd).is_none());
++
++        let second = breaker.record_failure(hwnd, "uia_timeout");
++        assert!(second.tripped);
++        assert_eq!(second.consecutive_failures, 2);
++
++        let checked = breaker.check(hwnd).expect("第二次失败后应处于熔断态");
++        assert!(checked.tripped);
++        assert_eq!(checked.reason, Some("uia_timeout"));
++
++        breaker.reset(hwnd);
++        assert!(breaker.check(hwnd).is_none());
++    }
++}
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/win32/windows.rs b/libs/cua-driver/rust/crates/platform-windows/src/win32/windows.rs
+index 3d66c60..a601600 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/win32/windows.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/win32/windows.rs
+@@ -343,6 +343,11 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
+     }
+     let minimized = unsafe { IsIconic(native) }.as_bool();
+     let (x, y, width, height) = get_window_bounds(native);
++    // 过滤非最小化的 1x1 / 极小隐藏幽灵窗与 DWM 隐身窗，避免污染列表头部。
++    if !minimized && (is_tiny_ghost_window(width, height) || window_is_cloaked(native)) {
++        return None;
++    }
++    let is_on_screen = !minimized && intersects_virtual_desktop(x, y, width, height);
+     Some(WindowInfo {
+         hwnd,
+         pid,
+@@ -351,7 +356,7 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
+         y,
+         width,
+         height,
+-        is_on_screen: !minimized,
++        is_on_screen,
+         minimized,
+     })
+ }
+@@ -410,6 +415,12 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+     // Get bounds — prefer DWM extended frame bounds (includes shadow), fallback to GetWindowRect.
+     let (x, y, w, h) = get_window_bounds(hwnd);
+ 
++    // 过滤非最小化的 1x1 等极小隐藏消息窗与 DWM 隐身窗（如后台挂起 UWP）。
++    if !minimized && (is_tiny_ghost_window(w, h) || window_is_cloaked(hwnd)) {
++        return TRUE;
++    }
++    let is_on_screen = !minimized && intersects_virtual_desktop(x, y, w, h);
++
+     state.lock().unwrap().windows.push(WindowInfo {
+         hwnd: hwnd.0 as u64,
+         pid,
+@@ -418,13 +429,207 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+         y,
+         width: w,
+         height: h,
+-        is_on_screen: !minimized,
++        is_on_screen,
+         minimized,
+     });
+ 
+     TRUE
+ }
+ 
++/// 判定是否为无意义的极小幽灵窗口（例如 1x1 或 0x0 的隐藏辅助窗）。
++pub(crate) fn is_tiny_ghost_window(width: i32, height: i32) -> bool {
++    width <= 4 || height <= 4
++}
++
++/// 获取多显示器拼接后的虚拟桌面矩形 `(x, y, width, height)`（物理像素）。
++pub fn virtual_desktop_bounds() -> (i32, i32, i32, i32) {
++    use windows::Win32::UI::WindowsAndMessaging::{
++        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
++        SM_YVIRTUALSCREEN,
++    };
++    unsafe {
++        (
++            GetSystemMetrics(SM_XVIRTUALSCREEN),
++            GetSystemMetrics(SM_YVIRTUALSCREEN),
++            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
++            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
++        )
++    }
++}
++
++/// 判断窗口矩形是否与当前虚拟桌面存在可见交集。
++pub(crate) fn intersects_virtual_desktop(x: i32, y: i32, w: i32, h: i32) -> bool {
++    if w <= 0 || h <= 0 {
++        return false;
++    }
++    let (vx, vy, vw, vh) = virtual_desktop_bounds();
++    let right = i64::from(x) + i64::from(w);
++    let bottom = i64::from(y) + i64::from(h);
++    let vright = i64::from(vx) + i64::from(vw);
++    let vbottom = i64::from(vy) + i64::from(vh);
++    right > i64::from(vx)
++        && i64::from(x) < vright
++        && bottom > i64::from(vy)
++        && i64::from(y) < vbottom
++}
++
++/// 单个物理显示器的完整信息（供 `get_screen_size` 和录屏区域裁剪共用）。
++#[derive(Debug, Clone)]
++pub struct MonitorInfo {
++    pub index: usize,
++    pub name: String,
++    pub primary: bool,
++    pub x: i32,
++    pub y: i32,
++    pub width: i32,
++    pub height: i32,
++    pub scale_factor: f64,
++}
++
++/// 枚举当前所有在线显示器（主显示器固定排在索引 0）。
++pub fn enumerate_monitors() -> Vec<MonitorInfo> {
++    use windows::Win32::Graphics::Gdi::{
++        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
++    };
++    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
++    const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
++
++    unsafe extern "system" fn cb(
++        hmon: HMONITOR,
++        _hdc: HDC,
++        _rect: *mut RECT,
++        lparam: LPARAM,
++    ) -> BOOL {
++        let list = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
++        let mut info = MONITORINFOEXW::default();
++        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
++        if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _).as_bool() {
++            let rc = info.monitorInfo.rcMonitor;
++            let primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
++            let name_len = info
++                .szDevice
++                .iter()
++                .position(|&c| c == 0)
++                .unwrap_or(info.szDevice.len());
++            let name = String::from_utf16_lossy(&info.szDevice[..name_len]);
++            let mut dpi_x = 96u32;
++            let mut dpi_y = 96u32;
++            let scale_factor = if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
++                .is_ok()
++                && dpi_x > 0
++            {
++                f64::from(dpi_x) / 96.0
++            } else {
++                1.0
++            };
++            list.push(MonitorInfo {
++                index: 0,
++                name,
++                primary,
++                x: rc.left,
++                y: rc.top,
++                width: (rc.right - rc.left).max(1),
++                height: (rc.bottom - rc.top).max(1),
++                scale_factor,
++            });
++        }
++        TRUE
++    }
++
++    let mut monitors: Vec<MonitorInfo> = Vec::new();
++    unsafe {
++        let _ = EnumDisplayMonitors(
++            None,
++            None,
++            Some(cb),
++            LPARAM(&mut monitors as *mut Vec<MonitorInfo> as isize),
++        );
++    }
++    // 将主显示器排在索引 0，副屏按左到右、上到下稳定排序。
++    monitors.sort_by_key(|m| (!m.primary, m.x, m.y));
++    for (idx, m) in monitors.iter_mut().enumerate() {
++        m.index = idx;
++    }
++    monitors
++}
++
++/// 枚举同一进程下当前可见的关联悬浮弹窗（如颜色选择器、右键菜单、下拉面板等，含无标题弹窗），
++/// 按 z-order 从底到顶排序以便叠加合成到主窗口截图上。
++pub fn list_visible_process_popups(pid: u32, main_hwnd: u64) -> Vec<(WindowInfo, String)> {
++    struct PopupState {
++        pid: u32,
++        main_hwnd: u64,
++        items: Vec<(WindowInfo, String)>,
++    }
++
++    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
++        let st = &mut *(lparam.0 as *mut PopupState);
++        let raw = hwnd.0 as u64;
++        if raw == st.main_hwnd || IsWindowVisible(hwnd).0 == 0 || IsIconic(hwnd).0 != 0 {
++            return TRUE;
++        }
++        let mut wpid = 0u32;
++        GetWindowThreadProcessId(hwnd, Some(&mut wpid));
++        if wpid != st.pid {
++            return TRUE;
++        }
++        let (x, y, w, h) = get_window_bounds(hwnd);
++        if is_tiny_ghost_window(w, h) || window_is_cloaked(hwnd) {
++            return TRUE;
++        }
++        let title_len = GetWindowTextLengthW(hwnd);
++        let title = if title_len > 0 {
++            let mut buf = vec![0u16; (title_len + 1) as usize];
++            GetWindowTextW(hwnd, &mut buf);
++            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
++            String::from_utf16_lossy(&buf[..len])
++        } else {
++            String::new()
++        };
++        let class_name = window_class_name(hwnd);
++        // 仅收录属于该主窗口的 owned 弹窗或典型悬浮菜单/弹出面板类（含无标题悬浮窗）。
++        let owner = GetWindow(hwnd, GW_OWNER)
++            .ok()
++            .filter(|o| !o.0.is_null())
++            .map(|o| o.0 as u64);
++        let is_popup_like = owner == Some(st.main_hwnd)
++            || title.is_empty()
++            || class_name == "#32768"
++            || class_name.contains("Popup")
++            || class_name.contains("DropDown")
++            || class_name.contains("Menu");
++        if is_popup_like {
++            st.items.push((
++                WindowInfo {
++                    hwnd: raw,
++                    pid: wpid,
++                    title,
++                    x,
++                    y,
++                    width: w,
++                    height: h,
++                    is_on_screen: true,
++                    minimized: false,
++                },
++                class_name,
++            ));
++        }
++        TRUE
++    }
++
++    let mut state = PopupState {
++        pid,
++        main_hwnd,
++        items: Vec::new(),
++    };
++    unsafe {
++        let _ = EnumWindows(Some(cb), LPARAM(&mut state as *mut PopupState as isize));
++    }
++    // EnumWindows 从顶到底遍历，反转为从底到顶合成，让最顶层弹窗盖在最上面。
++    state.items.reverse();
++    state.items
++}
++
+ fn get_window_bounds(hwnd: HWND) -> (i32, i32, i32, i32) {
+     unsafe {
+         let mut rect = RECT::default();

@@ -40,4 +40,10 @@ npm run bench
 
 ## 接入 MCP 客户端
 
-直接使用 `dist/cua-fast/mcp.json` 或 `dist/cua-fast/codex.toml` 中的配置（命令为 `dist/cua-fast/cua-driver.exe` 的绝对路径，参数为 `["mcp", "--direct"]`）。
+直接使用 `dist/cua-fast/mcp.json` 或 `dist/cua-fast/codex.toml` 中的配置（命令为 `dist/cua-fast/cua-driver.exe` 的绝对路径，参数为 `["mcp", "--direct", "--cursor-reduced-motion", "on"]`）。
+
+### 常用开关与新增能力
+- **工具按需分层**：默认暴露 `core`（17 个核心桌面操控工具，Schema 体积减少 53.7%）。需要录屏、浏览器、光标或全部工具时，可通过启动参数 `--profile core,recording` / `--profile full` 或环境变量 `CUA_DRIVER_TOOL_PROFILE=full` 切换（直接按工具名调用仍保持向后兼容）。
+- **网格坐标与弹窗截图**：`get_window_state` 支持 `grid: true`（`grid_step` 25–500，默认 100）、`include_popups: true`、`force_uia_refresh: true`。
+- **录屏精准裁剪**：`start_recording` 新增 `video_target`（`"primary"` 默认仅主屏 | `"window"` 按目标窗口 | `"display"` 指定显示器 | `"desktop"` 全虚拟桌面），并自动复用相邻帧与后台异步落盘。
+- **多会话前台排队锁**：并发前台调用或整段 `run_steps` 自动按 FIFO 事务排队，支持 `foreground_lock_timeout_ms` 或环境变量 `CUA_DRIVER_FG_LOCK_TIMEOUT_MS`。
