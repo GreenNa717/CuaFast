@@ -349,10 +349,10 @@ index be9e1de..61be7d4 100644
          .read()
 diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/foreground_lock.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/foreground_lock.rs
 new file mode 100644
-index 0000000..2a5e12c
+index 0000000..fe82997
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/cua-driver-core/src/foreground_lock.rs
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,572 @@
 +// SPDX-License-Identifier: MIT
 +// Copyright (c) 2026 Cua AI, Inc.
 +
@@ -366,7 +366,8 @@ index 0000000..2a5e12c
 +//!   避免多 Agent 并发抢焦点、乱拖拽与串字；并在虚拟光标和返回结果中透出持锁与等待状态。
 +
 +use std::collections::VecDeque;
-+use std::sync::{Arc, Mutex, OnceLock};
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex, OnceLock, RwLock};
 +use std::time::{Duration, Instant};
 +
 +use serde_json::{json, Value};
@@ -374,6 +375,65 @@ index 0000000..2a5e12c
 +
 +use crate::cursor_events::{emit_session_label, CursorEvent};
 +use crate::protocol::ToolResult;
++
++/// 极速输入模式环境变量名：默认开启（去人工停顿与慢速拖拽）；设为 `0` / `false` 可恢复上游慢速节拍。
++pub const FAST_INPUT_ENV: &str = "CUA_DRIVER_FAST_INPUT";
++
++/// 当前活跃的前台批处理事务嵌套深度（>0 表示整段 `run_steps` 持有独占前台事务）。
++static FG_TXN_DEPTH: AtomicUsize = AtomicUsize::new(0);
++
++/// 批量前台事务启动前记录的用户原前台窗口句柄（原始指针转 usize，0 表示未记录）。
++static FG_TXN_PRIOR_HWND: AtomicUsize = AtomicUsize::new(0);
++
++/// 平台注册的单次前台窗口恢复回调（批量事务结束时调用一次，替代每步 3 秒轮询抢焦）。
++static FG_RESTORE_HOOK: RwLock<Option<fn(usize)>> = RwLock::new(None);
++
++/// 判断是否启用极速输入模式（默认开启，显式配置 `CUA_DRIVER_FAST_INPUT=0/false/no/off` 时关闭）。
++pub fn fast_input_enabled() -> bool {
++    match std::env::var(FAST_INPUT_ENV) {
++        Ok(raw) => !matches!(
++            raw.trim().to_ascii_lowercase().as_str(),
++            "0" | "false" | "no" | "off"
++        ),
++        Err(_) => true,
++    }
++}
++
++/// 注册平台层的前台窗口单次恢复函数，在批量前台事务结束释放锁时自动回调一次。
++pub fn set_foreground_restore_hook(hook: fn(usize)) {
++    *FG_RESTORE_HOOK
++        .write()
++        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
++}
++
++/// 判断当前是否处于批量前台事务中（用于跳过每步重复切焦、每步还原焦点和 3 秒恢复轮询）。
++pub fn is_foreground_transaction_active() -> bool {
++    FG_TXN_DEPTH.load(Ordering::Acquire) > 0
++}
++
++/// 在批量前台事务期间记录“事务开始前的第一个原前台窗口句柄”，仅首次非零值生效。
++pub fn record_transaction_prior_foreground(hwnd: usize) {
++    if hwnd == 0 || !is_foreground_transaction_active() {
++        return;
++    }
++    let _ = FG_TXN_PRIOR_HWND.compare_exchange(0, hwnd, Ordering::AcqRel, Ordering::Acquire);
++}
++
++/// 当最外层批量前台事务退出时，取出记录的原前台窗口并触发平台恢复回调一次。
++fn finish_foreground_transaction() {
++    let prev = FG_TXN_DEPTH.fetch_sub(1, Ordering::AcqRel);
++    if prev == 1 {
++        let prior = FG_TXN_PRIOR_HWND.swap(0, Ordering::AcqRel);
++        if prior != 0 {
++            let hook = *FG_RESTORE_HOOK
++                .read()
++                .unwrap_or_else(|poisoned| poisoned.into_inner());
++            if let Some(restore) = hook {
++                restore(prior);
++            }
++        }
++    }
++}
 +
 +/// 默认前台排队等待超时（毫秒），可通过环境变量 `CUA_DRIVER_FG_LOCK_TIMEOUT_MS` 调整。
 +pub const DEFAULT_FG_LOCK_TIMEOUT_MS: u64 = 15_000;
@@ -484,6 +544,7 @@ index 0000000..2a5e12c
 +                coordinator: None,
 +                token: active.token,
 +                restore_label: None,
++                owns_txn_depth: false,
 +                meta: ForegroundLockMeta {
 +                    session: active.session,
 +                    waited_ms: 0,
@@ -506,11 +567,15 @@ index 0000000..2a5e12c
 +                state.holder_token = Some(id);
 +                state.holder_session = Some(session_label.clone());
 +                drop(state);
++                if transaction {
++                    FG_TXN_DEPTH.fetch_add(1, Ordering::AcqRel);
++                }
 +                emit_lock_badge(&session_label, Some("fg_lock"));
 +                return Ok(ForegroundLease {
 +                    coordinator: Some(self),
 +                    token: id,
 +                    restore_label: Some(session_label.clone()),
++                    owns_txn_depth: transaction,
 +                    meta: ForegroundLockMeta {
 +                        session: session_label,
 +                        waited_ms: 0,
@@ -552,11 +617,15 @@ index 0000000..2a5e12c
 +                    state.holder_session = Some(session_label.clone());
 +                    let waited_ms = started.elapsed().as_millis() as u64;
 +                    drop(state);
++                    if transaction {
++                        FG_TXN_DEPTH.fetch_add(1, Ordering::AcqRel);
++                    }
 +                    emit_lock_badge(&session_label, Some("fg_lock"));
 +                    return Ok(ForegroundLease {
 +                        coordinator: Some(self),
 +                        token: my_id,
 +                        restore_label: Some(session_label.clone()),
++                        owns_txn_depth: transaction,
 +                        meta: ForegroundLockMeta {
 +                            session: session_label,
 +                            waited_ms,
@@ -631,11 +700,12 @@ index 0000000..2a5e12c
 +    }
 +}
 +
-+/// 前台排队租约守卫：RAII 自动释放锁并恢复虚拟光标标签。
++/// 前台排队租约守卫：RAII 自动释放锁、在批量事务结束时单次还原原前台窗口并恢复虚拟光标标签。
 +pub struct ForegroundLease {
 +    coordinator: Option<&'static ForegroundCoordinator>,
 +    token: u64,
 +    restore_label: Option<String>,
++    owns_txn_depth: bool,
 +    meta: ForegroundLockMeta,
 +}
 +
@@ -657,6 +727,10 @@ index 0000000..2a5e12c
 +
 +impl Drop for ForegroundLease {
 +    fn drop(&mut self) {
++        if self.owns_txn_depth {
++            self.owns_txn_depth = false;
++            finish_foreground_transaction();
++        }
 +        if let Some(coord) = self.coordinator.take() {
 +            coord.release(self.token);
 +        }
@@ -808,6 +882,47 @@ index 0000000..2a5e12c
 +        let structured = err.structured_content.unwrap();
 +        assert_eq!(structured["code"], "foreground_lock_timeout");
 +        assert_eq!(structured["foreground_lock"]["holder"], "busy-session");
++    }
++
++    /// 验证批量事务期间仅首次记录原前台窗口，内层重入释放不触发还原，最外层释放时仅触发一次恢复回调。
++    #[tokio::test]
++    async fn transaction_restores_prior_foreground_once_on_outer_drop() {
++        static RESTORED_COUNT: AtomicUsize = AtomicUsize::new(0);
++        static RESTORED_HWND: AtomicUsize = AtomicUsize::new(0);
++        fn test_restore_hook(hwnd: usize) {
++            RESTORED_HWND.store(hwnd, Ordering::SeqCst);
++            RESTORED_COUNT.fetch_add(1, Ordering::SeqCst);
++        }
++
++        RESTORED_COUNT.store(0, Ordering::SeqCst);
++        RESTORED_HWND.store(0, Ordering::SeqCst);
++        set_foreground_restore_hook(test_restore_hook);
++
++        let coord: &'static ForegroundCoordinator = Box::leak(Box::new(ForegroundCoordinator::new()));
++        let outer = coord
++            .acquire("txn-session", true, Duration::from_secs(1))
++            .await
++            .unwrap();
++        assert!(is_foreground_transaction_active());
++        record_transaction_prior_foreground(0x1111);
++        record_transaction_prior_foreground(0x2222);
++
++        outer
++            .scope(async {
++                let inner = coord
++                    .acquire("txn-session", false, Duration::from_secs(1))
++                    .await
++                    .unwrap();
++                drop(inner);
++                assert_eq!(RESTORED_COUNT.load(Ordering::SeqCst), 0);
++            })
++            .await;
++
++        assert_eq!(RESTORED_COUNT.load(Ordering::SeqCst), 0);
++        drop(outer);
++        assert!(!is_foreground_transaction_active());
++        assert_eq!(RESTORED_COUNT.load(Ordering::SeqCst), 1);
++        assert_eq!(RESTORED_HWND.load(Ordering::SeqCst), 0x1111);
 +    }
 +}
 diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/image_utils.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/image_utils.rs
@@ -1528,10 +1643,10 @@ index 7c87c7f..e4b742d 100644
                  crate::desktop_capture_scale::record_desktop_state(
 diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/tool_profile.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/tool_profile.rs
 new file mode 100644
-index 0000000..28ac5f1
+index 0000000..e392e91
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/cua-driver-core/src/tool_profile.rs
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,223 @@
 +// SPDX-License-Identifier: MIT
 +// Copyright (c) 2026 Cua AI, Inc.
 +
@@ -1555,7 +1670,7 @@ index 0000000..28ac5f1
 +/// 进程内通过 CLI `--profile` 显式覆盖的分层值。
 +static CLI_PROFILE_OVERRIDE: RwLock<Option<String>> = RwLock::new(None);
 +
-+/// 核心高频桌面控制工具集（16 个，覆盖发现、读窗、网格截图、点/拖/滚/填/键、批处理与指南）。
++/// 核心高频桌面控制工具集（18 个，覆盖发现、读窗、网格截图、点/拖/滚/填/键、批处理、脚本与指南）。
 +const CORE_TOOLS: &[&str] = &[
 +    "list_apps",
 +    "list_windows",
@@ -1573,6 +1688,7 @@ index 0000000..28ac5f1
 +    "press_key",
 +    "hotkey",
 +    "run_steps",
++    "run_script",
 +    "get_guide",
 +];
 +
@@ -1584,9 +1700,8 @@ index 0000000..28ac5f1
 +    "replay_trajectory",
 +];
 +
-+/// 脚本与高级窗口辅助工具集。
++/// 高级窗口辅助工具集。
 +const ADVANCED_TOOLS: &[&str] = &[
-+    "run_script",
 +    "verify_state",
 +    "zoom",
 +    "set_window_frame",
@@ -1736,6 +1851,7 @@ index 0000000..28ac5f1
 +    fn core_profile_exposes_focused_desktop_subset() {
 +        assert!(is_tool_enabled_for_profile("get_window_state", "core"));
 +        assert!(is_tool_enabled_for_profile("run_steps", "core"));
++        assert!(is_tool_enabled_for_profile("run_script", "core"));
 +        assert!(is_tool_enabled_for_profile("click", "core"));
 +        assert!(is_tool_enabled_for_profile("get_guide", "core"));
 +        assert!(!is_tool_enabled_for_profile("install_ffmpeg", "core"));
@@ -2063,28 +2179,188 @@ index 2ae2431..3d1f6fb 100644
  mod duplication_crop_tests {
      use super::{crop_bgra, FrameGeometry};
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/input/keyboard.rs b/libs/cua-driver/rust/crates/platform-windows/src/input/keyboard.rs
-index aa0db7d..405737f 100644
+index aa0db7d..abe8a93 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/input/keyboard.rs
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/input/keyboard.rs
-@@ -951,6 +951,18 @@ fn with_confirmed_foreground<T>(
+@@ -950,8 +950,30 @@ fn with_confirmed_foreground<T>(
+     focus: impl FnOnce() -> Result<()>,
      body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget, &mut TypingTurn) -> Result<T>,
  ) -> Result<T> {
++    let in_fg_txn = cua_driver_core::foreground_lock::is_foreground_transaction_active();
      let previous = unsafe { GetForegroundWindow() };
-+    // 若当前前台窗口已是目标主窗口同进程的可见关联悬浮弹窗（如 Axure 颜色选择器、下拉面板），
+-    let _ = unsafe { crate::input::force_foreground_assisted(target) };
++    if in_fg_txn {
++        cua_driver_core::foreground_lock::record_transaction_prior_foreground(previous.0 as usize);
++    }
++    // 若当前前台窗口已是目标主窗口同进程的可见关联悬浮弹窗（包括无 GW_OWNER 的取色器、下拉面板、右键菜单），
 +    // 保留该弹窗的焦点，不要强行把前台切回主窗口导致弹窗失焦或输入丢失。
 +    let effective_target = if !previous.0.is_null()
 +        && previous != target
-+        && crate::win32::capture_foreground_target(target.0 as usize as u64).is_some_and(|ft| {
++        && (crate::win32::capture_foreground_target(target.0 as usize as u64).is_some_and(|ft| {
 +            foreground_matches_target_or_owned_window(ft, previous.0 as usize as u64)
-+        }) {
++        }) || crate::win32::is_same_pid_visible_popup(
++            target.0 as usize as u64,
++            previous.0 as usize as u64,
++        )) {
 +        previous
 +    } else {
 +        target
 +    };
 +    let target = effective_target;
-     let _ = unsafe { crate::input::force_foreground_assisted(target) };
++    // 目标窗口已在前台时跳过多余的强制切焦，避免批量连续输入产生冗余系统调用。
++    if unsafe { GetForegroundWindow() } != target {
++        let _ = unsafe { crate::input::force_foreground_assisted(target) };
++    }
      if !wait_for_exact_foreground(target, Duration::from_millis(500)) {
          let actual = unsafe { GetForegroundWindow() };
+         if !previous.0.is_null() && previous != target {
+@@ -1062,7 +1084,7 @@ fn with_confirmed_foreground<T>(
+         // fronted it (browser setup) must not restore its own prior window.
+         return result.map_err(|error| ForegroundNotRestored { error, turn }.into());
+     }
+-    if !previous.0.is_null() && previous != target {
++    if !in_fg_txn && !previous.0.is_null() && previous != target {
+         let _ = unsafe { SetForegroundWindow(previous) };
+     }
+     result
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs b/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs
+index f140d4d..2c8d13f 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs
+@@ -655,26 +655,29 @@ fn send_click_synthesized_mods_impl(
+         },
+     };
+ 
++    let in_fg_txn = cua_driver_core::foreground_lock::is_foreground_transaction_active();
++    let fast_input = cua_driver_core::foreground_lock::fast_input_enabled();
++
+     unsafe {
+         // Save previous foreground + cursor position so we can restore.
+         let prev_fg = GetForegroundWindow();
++        if activate && in_fg_txn {
++            cua_driver_core::foreground_lock::record_transaction_prior_foreground(
++                prev_fg.0 as usize,
++            );
++        }
+         let mut prev_cursor = POINT::default();
+         let prev_cursor_valid = GetCursorPos(&mut prev_cursor).is_ok();
+ 
+-        // Bring the target to the top of the VISIBLE z-order so the
+-        // coordinate-routed SendInput mouse click lands on it — WITHOUT stealing
+-        // focus. `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)` is **lock-free**:
+-        // it works from a non-UIAccess process even on a maxed foreground-lock
+-        // (unlike `SetForegroundWindow`, which the lock denies), and sends no
+-        // WM_ACTIVATE. `NoActivateGuard` then keeps the click itself from
+-        // activating the target. This is the macOS-aligned "front → act →
+-        // restore" for pointer input, done the one Windows way that doesn't
+-        // need UIAccess — the technique the OG GTK path used. (Keyboard
+-        // foreground still needs *real* focus; only pointer can be z-routed.)
+-        // Capture whether the target was ALREADY always-on-top so we don't strip
+-        // that state on restore — only demote below if WE promoted it.
+         let was_topmost = (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0;
+-        if activate && !crate::input::force_foreground_assisted(target).0 {
++        let already_target_or_popup = prev_fg == target
++            || crate::win32::is_same_pid_visible_popup(
++                target.0 as usize as u64,
++                prev_fg.0 as usize as u64,
++            );
++        // 目标窗口或同进程可见弹窗已在前台时直接跳过重复切焦，既提速又避免关掉当前取色器/下拉菜单。
++        if activate && !already_target_or_popup && !crate::input::force_foreground_assisted(target).0
++        {
+             let actual = GetForegroundWindow();
+             bail!(
+                 "foreground_unavailable: Windows did not activate exact target HWND {:?} \
+@@ -755,15 +758,15 @@ fn send_click_synthesized_mods_impl(
+             }
+         }
+ 
+-        // Let the target process mouse-up before any cursor or z-order restore.
+-        // Retained-mode frameworks establish capture/focus on mouse-down and can
+-        // lose the click if the real cursor is warped away while those queued
+-        // messages are still being dispatched. A desktop click restores nothing.
+-        sleep(Duration::from_millis(if mode == ClickMode::Window {
++        // 极速输入模式或批量前台事务中大幅缩短点击后人工停顿（120ms -> 15ms），减少每步等待。
++        let post_click_ms = if fast_input || in_fg_txn {
++            15
++        } else if mode == ClickMode::Window {
+             120
+         } else {
+             40
+-        }));
++        };
++        sleep(Duration::from_millis(post_click_ms));
+         if !was_topmost && !activate {
+             let _ = SetWindowPos(
+                 target,
+@@ -790,8 +793,8 @@ fn send_click_synthesized_mods_impl(
+             if prev_cursor_valid {
+                 let _ = SetCursorPos(prev_cursor.x, prev_cursor.y);
+             }
+-        } else if mode == ClickMode::Window && prev_cursor_valid {
+-            // Restore our injected movement, but leave a later user/app move alone.
++        } else if mode == ClickMode::Window && prev_cursor_valid && !in_fg_txn {
++            // 非批量事务时归还物理鼠标位置；批量事务内跳过反复回弹光标，提升连续点击效率。
+             let mut current_cursor = POINT::default();
+             if GetCursorPos(&mut current_cursor).is_ok()
+                 && cursor_still_at_injected_click(current_cursor.x, current_cursor.y, sx, sy)
+@@ -811,6 +814,9 @@ fn send_click_synthesized_mods_impl(
+             if !crate::win32::foreground_after_click_matches(
+                 foreground_target.expect("foreground target captured before input"),
+                 actual.0 as usize as u64,
++            ) && !crate::win32::is_same_pid_visible_popup(
++                target.0 as usize as u64,
++                actual.0 as usize as u64,
+             ) {
+                 bail!(
+                     "foreground_unavailable: exact target HWND {:?} or a verified same-process \
+@@ -983,8 +989,16 @@ fn send_drag_synthesized_impl(
+         0
+     };
+ 
++    let in_fg_txn = cua_driver_core::foreground_lock::is_foreground_transaction_active();
++    let fast_input = cua_driver_core::foreground_lock::fast_input_enabled();
++
+     unsafe {
+         let prev_fg = GetForegroundWindow();
++        if activate && in_fg_txn {
++            cua_driver_core::foreground_lock::record_transaction_prior_foreground(
++                prev_fg.0 as usize,
++            );
++        }
+         let mut prev_cursor = POINT::default();
+         let _ = GetCursorPos(&mut prev_cursor);
+         // Capture whether the target was ALREADY always-on-top so we only demote
+@@ -1026,7 +1040,12 @@ fn send_drag_synthesized_impl(
+         };
+ 
+         let noactivate = if activate {
+-            if !crate::input::force_foreground_assisted(target).0 {
++            let already_target_or_popup = prev_fg == target
++                || crate::win32::is_same_pid_visible_popup(
++                    target.0 as usize as u64,
++                    prev_fg.0 as usize as u64,
++                );
++            if !already_target_or_popup && !crate::input::force_foreground_assisted(target).0 {
+                 let actual = GetForegroundWindow();
+                 bail!(
+                     "foreground_unavailable: Windows did not activate exact target HWND {:?} \
+@@ -1149,13 +1168,10 @@ fn send_drag_synthesized_impl(
+         let released = SendInput(&release, std::mem::size_of::<INPUT>() as i32) == 1
+             || SendInput(&release, std::mem::size_of::<INPUT>() as i32) == 1;
+ 
+-        // Brief settle, so a target that samples live key state while handling
+-        // the button release still sees the modifiers held. Then release them
+-        // and restore z-order (demote target, restack user's window — no
+-        // activation) and the cursor.
+-        sleep(Duration::from_millis(40));
++        // 极速输入模式或批量前台事务中缩短松键后的停顿（40ms -> 10ms），批量内跳过每步回弹光标。
++        sleep(Duration::from_millis(if fast_input || in_fg_txn { 10 } else { 40 }));
+         let modifiers_released = release_modifiers();
+-        restore(released);
++        restore(released && !(activate && in_fg_txn));
+         drop(noactivate);
+ 
+         if !released {
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/lib.rs b/libs/cua-driver/rust/crates/platform-windows/src/lib.rs
 index 65bbd11..240a3cf 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/lib.rs
@@ -2276,9 +2552,18 @@ index db28f76..aa22fea 100644
  }
  
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs
-index 8b35a1d..c805049 100644
+index 8b35a1d..1ed0cdb 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs
+@@ -15,7 +15,7 @@ use std::sync::Arc;
+ use super::impl_::{
+     bitmap_to_screen, element_target_rect, is_windowless_desktop_action, minimized_element_refusal,
+     overlay_glide_to, overlay_glide_to_target, pin_overlay_above, resolve_cursor_key,
+-    resolve_onscreen_point_with_scroll, restore_foreground_polling_best_effort, screenshot_scale,
++    resolve_onscreen_point_with_scroll, schedule_restore_foreground_best_effort, screenshot_scale,
+     winui3_background_gesture, ToolState,
+ };
+ 
 @@ -222,6 +222,7 @@ impl Tool for ClickTool {
                      "modifier": cua_driver_core::tool_schema::modifier_schema(),
                      "from_zoom":{"type":"boolean","description":"When true, x and y are pixel coordinates in the last `zoom` image for this pid. The driver maps them back to window coords."},
@@ -2287,6 +2572,33 @@ index 8b35a1d..c805049 100644
                      "delivery_mode": crate::input::delivery::delivery_mode_schema()
                  },"additionalProperties":false
              }),
+@@ -599,7 +600,7 @@ impl Tool for ClickTool {
+                     }
+                 })
+                 .await;
+-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
++                schedule_restore_foreground_best_effort(prev_fg_addr, pid);
+                 let half = if want_expand { "dropdown" } else { "press" };
+                 return match send_result {
+                     Ok(Ok(())) => ToolResult::text(format!(
+@@ -762,7 +763,7 @@ impl Tool for ClickTool {
+                     }
+                 })
+                 .await;
+-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
++                schedule_restore_foreground_best_effort(prev_fg_addr, pid);
+                 return match send_result {
+                     Ok(Ok(())) => ToolResult::text(format!(
+                         "✅ Performed SendInput click on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
+@@ -1137,7 +1138,7 @@ impl Tool for ClickTool {
+                     }
+                 })
+                 .await;
+-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
++                schedule_restore_foreground_best_effort(prev_fg_addr, pid);
+                 return match send_result {
+                     Ok(Ok(())) => {
+                         let click_word = match count {
 @@ -1223,7 +1224,19 @@ impl Tool for ClickTool {
                      Err(error) => ToolResult::error(format!("Task error: {error}")),
                  };
@@ -2308,6 +2620,100 @@ index 8b35a1d..c805049 100644
              if use_uia {
                  let outcome = tokio::task::spawn_blocking({
                      let admitted = admitted.clone();
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/double_click.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/double_click.rs
+index 245f2e9..adba8ab 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/double_click.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/double_click.rs
+@@ -12,7 +12,7 @@ use std::sync::Arc;
+ use super::impl_::{
+     bitmap_to_screen, chromium_click_short_circuit, element_target_rect, overlay_glide_to,
+     overlay_glide_to_target, pin_overlay_above, resolve_cursor_key,
+-    resolve_onscreen_point_with_scroll, restore_foreground_polling_best_effort, screenshot_scale,
++    resolve_onscreen_point_with_scroll, schedule_restore_foreground_best_effort, screenshot_scale,
+     winui3_background_gesture, ToolState,
+ };
+ 
+@@ -226,7 +226,7 @@ impl Tool for DoubleClickTool {
+                     }
+                 })
+                 .await;
+-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
++                schedule_restore_foreground_best_effort(prev_fg_addr, pid);
+                 return match send_result {
+                     Ok(Ok(())) => ToolResult::text(format!(
+                         "✅ Sent double-click via SendInput on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
+@@ -347,7 +347,7 @@ impl Tool for DoubleClickTool {
+                     }
+                 })
+                 .await;
+-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
++                schedule_restore_foreground_best_effort(prev_fg_addr, pid);
+                 return match send_result {
+                     Ok(Ok(())) => ToolResult::text(format!(
+                         "✅ Sent double-click via SendInput to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/drag.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/drag.rs
+index 4b8818b..1efdc86 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/drag.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/drag.rs
+@@ -13,7 +13,7 @@ use std::sync::Arc;
+ 
+ use super::impl_::{
+     bitmap_to_screen, overlay_glide_to, pin_overlay_above, resolve_cursor_key,
+-    restore_foreground_polling_best_effort, screenshot_scale, winui3_background_gesture, ToolState,
++    schedule_restore_foreground_best_effort, screenshot_scale, winui3_background_gesture, ToolState,
+ };
+ 
+ async fn track_overlay_drag(
+@@ -77,8 +77,8 @@ impl Tool for DragTool {
+                 "from_y":{"type":"number","description":"Drag-start Y in window-local screenshot pixels."},
+                 "to_x":{"type":"number","description":"Drag-end X in window-local screenshot pixels."},
+                 "to_y":{"type":"number","description":"Drag-end Y in window-local screenshot pixels."},
+-                "duration_ms":{"type":"integer","minimum":0,"maximum":10000,"description":"Wall-clock duration of drag path. Default: 500."},
+-                "steps":{"type":"integer","minimum":1,"maximum":200,"description":"Number of intermediate WM_MOUSEMOVE events. Default: 20."},
++                "duration_ms":{"type":"integer","minimum":0,"maximum":10000,"description":"Wall-clock duration of drag path in ms. Fast mode default: 80 (legacy CUA_DRIVER_FAST_INPUT=0 default: 500)."},
++                "steps":{"type":"integer","minimum":1,"maximum":200,"description":"Number of intermediate WM_MOUSEMOVE events. Fast mode default: 6 (legacy CUA_DRIVER_FAST_INPUT=0 default: 20)."},
+                 "modifier": cua_driver_core::tool_schema::modifier_schema(),
+                 "button": cua_driver_core::tool_schema::button_schema(),
+                 "from_zoom":{"type":"boolean","description":"When true, coordinates are in the last zoom image for this pid."},
+@@ -103,8 +103,12 @@ impl Tool for DragTool {
+             let from_y = input.from_y as i32;
+             let to_x = input.to_x as i32;
+             let to_y = input.to_y as i32;
+-            let duration_ms = input.duration_ms.unwrap_or(500);
+-            let steps = input.steps.unwrap_or(20) as usize;
++            // 极速输入模式默认采用 80ms / 6 步，显式传参时严格按调用方参数执行；关闭 CUA_DRIVER_FAST_INPUT 时回退 500ms / 20 步。
++            let fast_input = cua_driver_core::foreground_lock::fast_input_enabled();
++            let default_duration_ms = if fast_input { 80 } else { 500 };
++            let default_steps = if fast_input { 6 } else { 20 };
++            let duration_ms = input.duration_ms.unwrap_or(default_duration_ms);
++            let steps = input.steps.unwrap_or(default_steps) as usize;
+             let button = input.button.unwrap_or(ClickButton::Left).as_str();
+             let modifiers = input.modifier.unwrap_or_default();
+             // Issue #5783: resolve the window that actually owns the drag
+@@ -198,8 +202,12 @@ impl Tool for DragTool {
+             };
+ 
+         let hwnd_opt = args.opt_u64("window_id");
+-        let duration_ms = args.u64_or("duration_ms", 500);
+-        let steps = args.u64_or("steps", 20) as usize;
++        // 极速输入模式默认采用 80ms / 6 步，显式传参时严格尊重调用方；关闭 CUA_DRIVER_FAST_INPUT 时回退 500ms / 20 步。
++        let fast_input = cua_driver_core::foreground_lock::fast_input_enabled();
++        let default_duration_ms = if fast_input { 80 } else { 500 };
++        let default_steps = if fast_input { 6 } else { 20 };
++        let duration_ms = args.u64_or("duration_ms", default_duration_ms);
++        let steps = args.u64_or("steps", default_steps) as usize;
+         let button = args.str_or("button", "left");
+         let from_zoom = args.bool_or("from_zoom", false);
+ 
+@@ -351,7 +359,7 @@ impl Tool for DragTool {
+                 steps,
+             );
+             let (send_result, ()) = tokio::join!(send_result, visual_drag);
+-            tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
++            schedule_restore_foreground_best_effort(prev_fg_addr, pid);
+             let button_suffix = if button == "left" {
+                 String::new()
+             } else {
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/get_screen_size.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/get_screen_size.rs
 index f9e040c..be47078 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/tools/get_screen_size.rs
@@ -2361,13 +2767,125 @@ index f9e040c..be47078 100644
      }
  }
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs
-index 8840d9b..b9cbc8b 100644
+index 8840d9b..d5707df 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs
-@@ -257,6 +257,32 @@ const UIA_WALK_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_m
+@@ -136,6 +136,43 @@ mod get_window_state_actions_tests {
+         assert_eq!(redact_password_value(secret.clone(), Some(false)), secret);
+         assert_eq!(redact_password_value(secret.clone(), None), secret);
+     }
++
++    /// 验证截图编码格式解析：默认 PNG，支持显式 JPEG 及质量范围校验。
++    #[test]
++    fn resolve_screenshot_encoding_parses_png_and_jpeg() {
++        use cua_driver_core::image_utils::ScreenshotEncoding;
++        assert_eq!(
++            resolve_screenshot_encoding_with_default(&json!({}), None).unwrap(),
++            ScreenshotEncoding::Png
++        );
++        assert_eq!(
++            resolve_screenshot_encoding_with_default(&json!({"image_format": "jpeg"}), None)
++                .unwrap(),
++            ScreenshotEncoding::Jpeg { quality: 80 }
++        );
++        assert_eq!(
++            resolve_screenshot_encoding_with_default(
++                &json!({"image_format": "jpeg", "image_quality": 70}),
++                None
++            )
++            .unwrap(),
++            ScreenshotEncoding::Jpeg { quality: 70 }
++        );
++        assert_eq!(
++            resolve_screenshot_encoding_with_default(&json!({}), Some("jpeg")).unwrap(),
++            ScreenshotEncoding::Jpeg { quality: 80 }
++        );
++        assert!(resolve_screenshot_encoding_with_default(
++            &json!({"image_format": "png", "image_quality": 70}),
++            None
++        )
++        .is_err());
++        assert!(resolve_screenshot_encoding_with_default(
++            &json!({"image_format": "webp"}),
++            None
++        )
++        .is_err());
++    }
+ }
+ 
+ // ── get_window_state ─────────────────────────────────────────────────────────
+@@ -257,6 +294,101 @@ const UIA_WALK_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_m
  /// Deadline for the window capture, separate from the walk budget.
  const UIA_SCREENSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
  
++/// 默认轻量 JPEG 压缩质量（兼顾自绘界面文字可读性与大幅缩小 Base64 体积）。
++const DEFAULT_LIGHTWEIGHT_JPEG_QUALITY: u8 = 80;
++
++/// 截图默认输出格式环境变量名（可选 `png` 或 `jpeg`，未设置时默认 `png`）。
++const DEFAULT_IMAGE_FORMAT_ENV: &str = "CUA_DRIVER_DEFAULT_IMAGE_FORMAT";
++
++/// 解析本次 `get_window_state` 的截图编码参数（支持 `image_format`、`image_quality` 及环境变量默认值）。
++fn resolve_screenshot_encoding(
++    args: &Value,
++) -> std::result::Result<cua_driver_core::image_utils::ScreenshotEncoding, String> {
++    let env_default = std::env::var(DEFAULT_IMAGE_FORMAT_ENV).ok();
++    resolve_screenshot_encoding_with_default(args, env_default.as_deref())
++}
++
++/// 带默认格式注入的纯函数版本，方便单元测试独立验证。
++fn resolve_screenshot_encoding_with_default(
++    args: &Value,
++    default_format: Option<&str>,
++) -> std::result::Result<cua_driver_core::image_utils::ScreenshotEncoding, String> {
++    use cua_driver_core::image_utils::{ScreenshotEncoding, MAX_JPEG_QUALITY};
++    let explicit_format = match args.get("image_format") {
++        None | Some(Value::Null) => None,
++        Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
++            "png" => Some(false),
++            "jpeg" | "jpg" => Some(true),
++            _ => {
++                return Err(format!(
++                    "image_format must be \"png\" or \"jpeg\", got \"{raw}\""
++                ))
++            }
++        },
++        Some(other) => {
++            return Err(format!(
++                "image_format must be \"png\" or \"jpeg\", got {other}"
++            ))
++        }
++    };
++    let use_jpeg = match explicit_format {
++        Some(v) => v,
++        None => matches!(
++            default_format
++                .map(|s| s.trim().to_ascii_lowercase())
++                .as_deref(),
++            Some("jpeg" | "jpg")
++        ),
++    };
++    let quality = match args.get("image_quality") {
++        None | Some(Value::Null) => None,
++        Some(value) => match value.as_u64() {
++            Some(q) if (1..=u64::from(MAX_JPEG_QUALITY)).contains(&q) => Some(q as u8),
++            _ => {
++                return Err(format!(
++                    "image_quality must be an integer from 1 to {MAX_JPEG_QUALITY}, got {value}"
++                ))
++            }
++        },
++    };
++    if use_jpeg {
++        Ok(ScreenshotEncoding::Jpeg {
++            quality: quality.unwrap_or(DEFAULT_LIGHTWEIGHT_JPEG_QUALITY),
++        })
++    } else if quality.is_some() {
++        Err("image_quality applies only when image_format is \"jpeg\"".to_owned())
++    } else {
++        Ok(ScreenshotEncoding::Png)
++    }
++}
++
 +/// 快速版优先使用可操作的原生控件。明确的图像参数、坐标网格、弹窗合成或不可靠的控件树需要新图；
 +/// 绝不复用旧像素，也不覆盖调用方的显式禁用（指定输出文件仍遵循上游语义）。
 +fn needs_image(args: &Value, reliable_controls: bool) -> bool {
@@ -2390,6 +2908,7 @@ index 8840d9b..b9cbc8b 100644
 +            !reliable_controls
 +                || args.get("max_image_dimension").is_some()
 +                || args.get("max_dimension").is_some()
++                || args.get("image_format").is_some()
 +                || args.get("include_accessibility_tree") == Some(&Value::Bool(false))
 +        })
 +}
@@ -2397,7 +2916,7 @@ index 8840d9b..b9cbc8b 100644
  #[async_trait]
  impl Tool for GetWindowStateTool {
      fn def(&self) -> &ToolDef {
-@@ -309,11 +335,10 @@ impl Tool for GetWindowStateTool {
+@@ -309,11 +441,10 @@ impl Tool for GetWindowStateTool {
                  unprojected walked snapshot; `returned_element_count` reports the projection. \
                  `elements_complete` describes the underlying walk and is unaffected by query \
                  projection.\n\n\
@@ -2413,7 +2932,7 @@ index 8840d9b..b9cbc8b 100644
                  The mirror image: pass `include_accessibility_tree:false` to SKIP the \
                  UIA walk entirely and return just the screenshot plus window metadata \
                  (window_bounds, app_name, window_title) — the capture-only path for a \
-@@ -353,14 +378,18 @@ impl Tool for GetWindowStateTool {
+@@ -353,14 +484,20 @@ impl Tool for GetWindowStateTool {
                  "window_id":{"type":"integer","description":"HWND of the target window. Must belong to `pid`. Enumerate via `list_windows` or read from `launch_app`'s `windows` array."},
                  "capture_mode": cua_driver_core::capture_mode::capture_mode_schema(),
                  "include_accessibility_tree":{"type":"boolean","description":"Default true — walk the UIA tree and return it (per `tree_format`) alongside the screenshot. Set false to SKIP the UIA walk entirely and return just the screenshot plus window metadata (window_bounds, app_name, window_title) — the capture-only path for a live window preview / picture-in-picture. Mirrors include_screenshot. Setting BOTH include_accessibility_tree:false AND include_screenshot:false is an error (nothing to return)."},
@@ -2430,11 +2949,13 @@ index 8840d9b..b9cbc8b 100644
 +                "grid":{"type":"boolean","description":"Optional. When true, overlays a coordinate ruler grid onto the returned screenshot (1:1 aligned with click/drag pixel coordinates) and forces a fresh capture. Default false."},
 +                "grid_step":{"type":"integer","minimum":25,"maximum":500,"description":"Optional grid spacing in pixels (25-500, default 100). Setting grid_step implies grid:true."},
 +                "include_popups":{"type":"boolean","description":"Optional. When true, composites visible same-process floating popups (color pickers, context menus, dropdowns) onto the window screenshot and returns their metadata. Default false."},
-+                "force_uia_refresh":{"type":"boolean","description":"Optional. Resets the per-window UIA circuit breaker and forces a fresh UIA walk even on custom-drawn windows. Default false."}
++                "force_uia_refresh":{"type":"boolean","description":"Optional. Resets the per-window UIA circuit breaker and forces a fresh UIA walk even on custom-drawn windows. Default false."},
++                "image_format":{"type":"string","enum":["png","jpeg"],"description":"Optional screenshot encoding format (\"png\" or \"jpeg\"). Defaults to CUA_DRIVER_DEFAULT_IMAGE_FORMAT env or \"png\". Use \"jpeg\" to shrink visual screenshot payloads."},
++                "image_quality":{"type":"integer","minimum":1,"maximum":95,"description":"Optional JPEG quality (1-95, default 80) when image_format is \"jpeg\"."}
              },"additionalProperties":false})),
              // Swift annotation: idempotent: false (each call is a fresh snapshot).
              read_only: true, destructive: false, idempotent: false, open_world: false,
-@@ -420,10 +449,18 @@ impl Tool for GetWindowStateTool {
+@@ -420,10 +557,18 @@ impl Tool for GetWindowStateTool {
              window.height,
          ));
          let app_name = tokio::task::spawn_blocking(move || {
@@ -2457,7 +2978,7 @@ index 8840d9b..b9cbc8b 100644
          })
          .await
          .ok()
-@@ -457,20 +494,13 @@ impl Tool for GetWindowStateTool {
+@@ -457,20 +602,17 @@ impl Tool for GetWindowStateTool {
              }
              .resolve()
          };
@@ -2468,6 +2989,10 @@ index 8840d9b..b9cbc8b 100644
 -        // time: an element ax action (element_index) or an element px action (x,y).
 -        // We don't read the arg; it stays in the schema only so old callers don't
 -        // trip additionalProperties:false.
++        let screenshot_encoding = match resolve_screenshot_encoding(&args) {
++            Ok(encoding) => encoding,
++            Err(message) => return ToolResult::error(message),
++        };
 +        // 兼容旧的 capture_mode 参数，实际截图决策在 UIA 遍历之后做。
          let view = match cua_driver_core::window_state_view::ViewOptions::from_args(&args) {
              Ok(view) => view,
@@ -2479,7 +3004,7 @@ index 8840d9b..b9cbc8b 100644
          // `display_only` is the public form of the internal observation-only
          // read: pixels for a preview, with no snapshot or capture change.
          let observation_only = display_only
-@@ -487,14 +517,6 @@ impl Tool for GetWindowStateTool {
+@@ -487,14 +629,6 @@ impl Tool for GetWindowStateTool {
              .unwrap_or(crate::uia::DEFAULT_MAX_DEPTH);
          let timeout_ms = cua_driver_core::tool_schema::resolve_timeout_ms(args.get("timeout_ms"));
  
@@ -2494,7 +3019,7 @@ index 8840d9b..b9cbc8b 100644
          // `include_accessibility_tree` (default true) mirrors include_screenshot:
          // set false to SKIP the UIA walk and return just the screenshot + window
          // metadata (the capture-only / preview path).
-@@ -502,8 +524,7 @@ impl Tool for GetWindowStateTool {
+@@ -502,8 +636,7 @@ impl Tool for GetWindowStateTool {
              .get("include_accessibility_tree")
              .and_then(|v| v.as_bool())
              != Some(false);
@@ -2504,7 +3029,7 @@ index 8840d9b..b9cbc8b 100644
              return ToolResult::error(
                  "Nothing to return: both include_accessibility_tree:false and \
                   include_screenshot:false. Set at least one to true, or pass \
-@@ -513,13 +534,54 @@ impl Tool for GetWindowStateTool {
+@@ -513,13 +646,54 @@ impl Tool for GetWindowStateTool {
  
          let state = self.state.clone();
          let q = query.clone();
@@ -2561,7 +3086,7 @@ index 8840d9b..b9cbc8b 100644
              let tree_task = tokio::task::spawn_blocking(move || {
                  let mut budget =
                      cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements);
-@@ -540,9 +602,47 @@ impl Tool for GetWindowStateTool {
+@@ -540,9 +714,47 @@ impl Tool for GetWindowStateTool {
              let started = std::time::Instant::now();
              let deadline = std::time::Duration::from_millis(timeout_ms) + UIA_WALK_BACKSTOP_GRACE;
              match tokio::time::timeout(deadline, tree_task).await {
@@ -2610,7 +3135,7 @@ index 8840d9b..b9cbc8b 100644
                      let class = crate::input::delivery::read_class_name(hwnd);
                      let walk = cua_driver_core::walk_budget::WalkOutcome::timed_out(
                          timeout_ms,
-@@ -567,45 +667,55 @@ impl Tool for GetWindowStateTool {
+@@ -567,45 +779,70 @@ impl Tool for GetWindowStateTool {
          } else {
              None
          };
@@ -2643,7 +3168,6 @@ index 8840d9b..b9cbc8b 100644
 -                                Some((Some(B64.encode(&png)), None, w, h, native_w, native_h, png)),
 -                                None,
 -                            )
--                        }
 +        // UIA 超时、截断、熔断、降级到 MSAA 或没有可操作控件时，保留视觉回退。
 +        let reliable = tripped_breaker.is_none()
 +            && tree_result.as_ref().is_some_and(|(tree, _, walk)| {
@@ -2673,8 +3197,15 @@ index 8840d9b..b9cbc8b 100644
 +                        resized
 +                    };
 +                    let (w, h) = crate::capture::png_dimensions_pub(&png)?;
++                    // 按需将最终截图转码为轻量 JPEG（保持原始 PNG 给 capture_bridge 使用，交付流使用目标格式）。
++                    let delivered_bytes = match screenshot_encoding {
++                        cua_driver_core::image_utils::ScreenshotEncoding::Png => png.clone(),
++                        cua_driver_core::image_utils::ScreenshotEncoding::Jpeg { quality } => {
++                            cua_driver_core::image_utils::png_bytes_to_jpeg(&png, quality)?
+                         }
++                    };
 +                    if let Some(ref path) = out_file {
-+                        std::fs::write(path, &png)?;
++                        std::fs::write(path, &delivered_bytes)?;
 +                        (
 +                            Some((None, Some(path.clone()), w, h, native_w, native_h, png)),
 +                            None,
@@ -2682,7 +3213,15 @@ index 8840d9b..b9cbc8b 100644
 +                    } else {
 +                        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 +                        (
-+                            Some((Some(B64.encode(&png)), None, w, h, native_w, native_h, png)),
++                            Some((
++                                Some(B64.encode(&delivered_bytes)),
++                                None,
++                                w,
++                                h,
++                                native_w,
++                                native_h,
++                                png,
++                            )),
 +                            None,
 +                        )
                      }
@@ -2702,7 +3241,7 @@ index 8840d9b..b9cbc8b 100644
              match tokio::time::timeout(UIA_SCREENSHOT_TIMEOUT, blocking).await {
                  Ok(join_result) => join_result
                      .map_err(|e| anyhow::anyhow!("task panic: {e}"))
-@@ -616,15 +726,66 @@ impl Tool for GetWindowStateTool {
+@@ -616,15 +853,66 @@ impl Tool for GetWindowStateTool {
                          "window capture did not finish within {}s",
                          UIA_SCREENSHOT_TIMEOUT.as_secs()
                      )),
@@ -2773,7 +3312,7 @@ index 8840d9b..b9cbc8b 100644
                  let screenshot_scale = screenshot_opt
                      .as_ref()
                      .map(|(_, _, w, _, native_w, _, _)| *native_w as f64 / *w as f64);
-@@ -653,7 +814,6 @@ impl Tool for GetWindowStateTool {
+@@ -653,7 +941,6 @@ impl Tool for GetWindowStateTool {
                      // native walk cannot prove absence in that projection.
                      structured["elements_complete"] =
                          json!(tr.elements_complete && !observation_only);
@@ -2781,7 +3320,7 @@ index 8840d9b..b9cbc8b 100644
                      walk.apply(&mut structured);
  
                      let (snapshot_id, replaced) = (!observation_only)
-@@ -686,6 +846,7 @@ impl Tool for GetWindowStateTool {
+@@ -686,6 +973,7 @@ impl Tool for GetWindowStateTool {
                          query.as_deref(),
                          &tr.tree_markdown,
                      );
@@ -2789,7 +3328,7 @@ index 8840d9b..b9cbc8b 100644
                      // Screenshot pixels: the capture's top-left is the DWM
                      // bitmap origin (the inverse of the pixel tools'
                      // `bitmap_to_screen`), downsized by delivered/native.
-@@ -702,7 +863,7 @@ impl Tool for GetWindowStateTool {
+@@ -702,7 +990,7 @@ impl Tool for GetWindowStateTool {
                      };
                      structured["total_element_count"] = json!(count);
                      structured["returned_element_count"] = json!(elements.len());
@@ -2798,7 +3337,32 @@ index 8840d9b..b9cbc8b 100644
                      cua_driver_core::element_query::publish_observations(
                          &mut structured,
                          build_observations(&tr.nodes),
-@@ -904,7 +1065,7 @@ impl Tool for GetWindowStateTool {
+@@ -850,7 +1138,14 @@ impl Tool for GetWindowStateTool {
+                     // part when the image went to disk so the response is never
+                     // empty on the capture-only path (which has no tree markdown).
+                     if let Some(b64) = b64_opt {
+-                        content.push(cua_driver_core::protocol::Content::image_png(b64));
++                        match screenshot_encoding {
++                            cua_driver_core::image_utils::ScreenshotEncoding::Png => {
++                                content.push(cua_driver_core::protocol::Content::image_png(b64));
++                            }
++                            cua_driver_core::image_utils::ScreenshotEncoding::Jpeg { .. } => {
++                                content.push(cua_driver_core::protocol::Content::image_jpeg(b64));
++                            }
++                        }
+                     } else if let Some(fp) = &file_path {
+                         content.push(cua_driver_core::protocol::Content::text(format!(
+                             "window_id={hwnd} pid={pid} size={w}x{h} screenshot written to {fp}"
+@@ -866,7 +1161,7 @@ impl Tool for GetWindowStateTool {
+                     // Surface 7: mirror the MCP image part's `mimeType` onto
+                     // the structured payload so consumers don't have to sniff
+                     // magic bytes off the base64 to know the format.
+-                    structured["screenshot_mime_type"] = json!("image/png");
++                    structured["screenshot_mime_type"] = json!(screenshot_encoding.mime_type());
+                     if let Some(capture_id) = capture_id {
+                         structured["capture_id"] = json!(capture_id);
+                     }
+@@ -904,7 +1199,7 @@ impl Tool for GetWindowStateTool {
  
                  cua_driver_core::window_inspection::mark_browser_chrome_capture_coverage(
                      &mut structured,
@@ -2807,7 +3371,7 @@ index 8840d9b..b9cbc8b 100644
                          cua_driver_core::window_inspection::BrowserChromeCaptureCoverage::NotObservable,
                      ),
                  );
-@@ -955,18 +1116,30 @@ impl Tool for GetWindowStateTool {
+@@ -955,18 +1250,30 @@ impl Tool for GetWindowStateTool {
      }
  }
  
@@ -2870,7 +3434,7 @@ index f1579b4..2bd1b21 100644
              // macOS-aligned: a `background` hotkey never fronts. This combo would
              // be silently dropped (VCL/classic-Win32 TranslateAccelerator, or
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs
-index 78ce893..1aadcd9 100644
+index 78ce893..f56e7bf 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs
 @@ -340,10 +340,15 @@ pub(crate) async fn overlay_glide_to_target(key: &str, sx: f64, sy: f64, target:
@@ -2893,6 +3457,76 @@ index 78ce893..1aadcd9 100644
          return;
      }
      crate::overlay::animate_cursor_to_target(key.to_owned(), sx, sy, target).await;
+@@ -788,10 +793,51 @@ pub(crate) fn is_chromium_browser_target(target: &str) -> bool {
+ /// than `HWND` directly) because `HWND` wraps `*mut c_void` which is
+ /// `!Send` and would prevent this future from being scheduled on the
+ /// multi-threaded tokio runtime.
++/// 在批量前台事务结束时单次恢复事务开始前的用户原前台窗口，避免每步动作来回抢焦。
++fn restore_foreground_window_once(prior_foreground_addr: usize) {
++    use windows::Win32::Foundation::HWND;
++    use windows::Win32::UI::WindowsAndMessaging::{
++        GetForegroundWindow, IsWindow, SetForegroundWindow,
++    };
++    if prior_foreground_addr == 0 {
++        return;
++    }
++    let prior = HWND(prior_foreground_addr as *mut _);
++    unsafe {
++        if IsWindow(Some(prior)).as_bool() && GetForegroundWindow() != prior {
++            let _ = SetForegroundWindow(prior);
++        }
++    }
++}
++
++/// 统一调度前台焦点恢复：处于批量前台事务（`run_steps`）中时仅记录最初的原前台窗口并跳过
++/// 每步 3 秒异步轮询，等待整批执行完由事务锁统一恢复一次；单步调用仍沿用原有异步恢复。
++pub(crate) fn schedule_restore_foreground_best_effort(
++    prior_foreground_addr: usize,
++    spawned_pid: u32,
++) {
++    if cua_driver_core::foreground_lock::is_foreground_transaction_active() {
++        cua_driver_core::foreground_lock::record_transaction_prior_foreground(
++            prior_foreground_addr,
++        );
++        return;
++    }
++    tokio::spawn(restore_foreground_polling_best_effort(
++        prior_foreground_addr,
++        spawned_pid,
++    ));
++}
++
+ pub(crate) async fn restore_foreground_polling_best_effort(
+     prior_foreground_addr: usize,
+     spawned_pid: u32,
+ ) {
++    if cua_driver_core::foreground_lock::is_foreground_transaction_active() {
++        cua_driver_core::foreground_lock::record_transaction_prior_foreground(
++            prior_foreground_addr,
++        );
++        return;
++    }
+     use windows::Win32::Foundation::{CloseHandle, HWND};
+     use windows::Win32::System::Threading::{
+         OpenProcess, WaitForInputIdle, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+@@ -1108,7 +1154,7 @@ pub(crate) async fn chromium_click_short_circuit(
+         crate::input::send_click_synthesized(hwnd, sx, sy, count, &button_owned)
+     })
+     .await;
+-    tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
++    schedule_restore_foreground_best_effort(prev_fg_addr, pid);
+     Some(match send_result {
+         Ok(Ok(())) => ToolResult::text(format!(
+             "✅ Sent {gesture} via SendInput to pid {pid} at screen ({sx},{sy}) (Chromium target)."
+@@ -1346,6 +1392,8 @@ pub fn build_registry_with_provider(
+             }
+         });
+     }
++    // 注册 Windows 平台批量前台事务单次焦点恢复回调，替代每步 3 秒轮询还原。
++    cua_driver_core::foreground_lock::set_foreground_restore_hook(restore_foreground_window_once);
+     r.register(Box::new(ListAppsTool));
+     r.register(Box::new(ListWindowsTool));
+     r.register(Box::new(GetWindowStateTool {
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/list_windows.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/list_windows.rs
 index 2b12c55..f9e3857 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/tools/list_windows.rs
@@ -2971,6 +3605,37 @@ index 2b12c55..f9e3857 100644
          ToolResult::text(lines.join("\n")).with_structured(structured)
      }
  }
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/right_click.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/right_click.rs
+index a63ba8c..d01c372 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/right_click.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/right_click.rs
+@@ -12,7 +12,7 @@ use std::sync::Arc;
+ use super::impl_::{
+     bitmap_to_screen, chromium_click_short_circuit, element_target_rect, overlay_glide_to,
+     overlay_glide_to_target, pin_overlay_above, resolve_cursor_key,
+-    resolve_onscreen_point_with_scroll, restore_foreground_polling_best_effort, screenshot_scale,
++    resolve_onscreen_point_with_scroll, schedule_restore_foreground_best_effort, screenshot_scale,
+     winui3_background_gesture, ToolState,
+ };
+ 
+@@ -232,7 +232,7 @@ impl Tool for RightClickTool {
+                     }
+                 })
+                 .await;
+-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
++                schedule_restore_foreground_best_effort(prev_fg_addr, pid);
+                 return match send_result {
+                     Ok(Ok(())) => ToolResult::text(format!(
+                         "✅ Sent right-click via SendInput on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
+@@ -346,7 +346,7 @@ impl Tool for RightClickTool {
+                     }
+                 })
+                 .await;
+-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
++                schedule_restore_foreground_best_effort(prev_fg_addr, pid);
+                 return match send_result {
+                     Ok(Ok(())) => ToolResult::text(format!(
+                         "✅ Sent right-click via SendInput to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/set_value.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/set_value.rs
 index 1199444..e869e8f 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/tools/set_value.rs
@@ -3275,11 +3940,71 @@ index 0000000..23661ed
 +        assert!(breaker.check(hwnd).is_none());
 +    }
 +}
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/win32/mod.rs b/libs/cua-driver/rust/crates/platform-windows/src/win32/mod.rs
+index dfa13bb..2db55e2 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/win32/mod.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/win32/mod.rs
+@@ -15,8 +15,8 @@ pub use apps::{
+ pub use installed_apps::{list_installed_apps, InstalledApp};
+ pub(crate) use windows::{
+     capture_foreground_target, find_window_by_pid_and_handle, foreground_after_click_matches,
+-    foreground_matches_target_or_owned_window, hosted_app_pid, list_windows_via_win32,
+-    lookup_window_for_pid, resolve_uwp_app_pid, window_closed_or_hidden, window_owner_pid,
+-    PidWindowLookup,
++    foreground_matches_target_or_owned_window, hosted_app_pid, is_same_pid_visible_popup,
++    list_windows_via_win32, lookup_window_for_pid, resolve_uwp_app_pid, window_closed_or_hidden,
++    window_owner_pid, PidWindowLookup,
+ };
+ pub use windows::{list_windows, resolve_uwp_host_window, WindowInfo};
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/win32/windows.rs b/libs/cua-driver/rust/crates/platform-windows/src/win32/windows.rs
-index 3d66c60..afdcaf3 100644
+index 3d66c60..14b9be3 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/win32/windows.rs
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/win32/windows.rs
-@@ -338,11 +338,16 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
+@@ -29,9 +29,9 @@ use windows::Win32::Graphics::Dwm::{
+     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+ };
+ use windows::Win32::UI::WindowsAndMessaging::{
+-    EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetWindow, GetWindowRect,
+-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+-    IsWindowVisible, GW_OWNER,
++    EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetWindow, GetWindowLongPtrW,
++    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
++    IsWindow, IsWindowVisible, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, WS_EX_TOOLWINDOW, WS_POPUP,
+ };
+ 
+ #[derive(Debug, Clone)]
+@@ -286,6 +286,30 @@ pub(crate) fn foreground_after_click_matches(target: ForegroundTarget, actual: u
+     foreground_matches(target, actual, true)
+ }
+ 
++/// 判断 `candidate` 是否为与 `target` 属于同一进程的可见浮动弹窗/工具面板/无标题弹层。
++/// 用于通用保留取色器、右键菜单、下拉面板等临时弹层焦点，无需针对具体软件写特判。
++pub(crate) fn is_same_pid_visible_popup(target: u64, candidate: u64) -> bool {
++    if target == 0 || candidate == 0 || target == candidate {
++        return false;
++    }
++    let (Some(target_pid), Some(candidate_pid)) =
++        (window_owner_pid(target), window_owner_pid(candidate))
++    else {
++        return false;
++    };
++    if target_pid != candidate_pid {
++        return false;
++    }
++    let cand_hwnd = HWND(candidate as *mut _);
++    if !unsafe { IsWindowVisible(cand_hwnd) }.as_bool() {
++        return false;
++    }
++    let style = unsafe { GetWindowLongPtrW(cand_hwnd, GWL_STYLE) } as u32;
++    let ex_style = unsafe { GetWindowLongPtrW(cand_hwnd, GWL_EXSTYLE) } as u32;
++    let title_len = unsafe { GetWindowTextLengthW(cand_hwnd) };
++    (style & WS_POPUP.0) != 0 || (ex_style & WS_EX_TOOLWINDOW.0) != 0 || title_len == 0
++}
++
+ /// Whether `hwnd` is destroyed or hidden.
+ pub(crate) fn window_closed_or_hidden(hwnd: u64) -> bool {
+     let native = HWND(hwnd as *mut _);
+@@ -338,11 +362,16 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
      unsafe { GetWindowTextW(native, &mut buf) };
      let title_len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
      let title = String::from_utf16_lossy(&buf[..title_len]);
@@ -3297,7 +4022,7 @@ index 3d66c60..afdcaf3 100644
      Some(WindowInfo {
          hwnd,
          pid,
-@@ -351,7 +356,7 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
+@@ -351,7 +380,7 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
          y,
          width,
          height,
@@ -3306,7 +4031,7 @@ index 3d66c60..afdcaf3 100644
          minimized,
      })
  }
-@@ -403,13 +408,19 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+@@ -403,13 +432,19 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
          let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
          String::from_utf16_lossy(&buf[..len])
      };
@@ -3327,7 +4052,7 @@ index 3d66c60..afdcaf3 100644
      state.lock().unwrap().windows.push(WindowInfo {
          hwnd: hwnd.0 as u64,
          pid,
-@@ -418,13 +429,207 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+@@ -418,13 +453,207 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
          y,
          width: w,
          height: h,
