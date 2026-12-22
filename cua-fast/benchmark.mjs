@@ -111,7 +111,7 @@ async function measure(command, home, fixture, output, windowId, label) {
 /** 启动可回读的离屏窗口，始终关闭本次创建的测试进程。 */
 async function main() {
   if (process.platform !== "win32" || !existsSync(baseline) || !existsSync(fast)) {
-    throw new Error("请在 Windows 上先执行 npm run cua:build -- --baseline");
+    throw new Error("请在 Windows 上先执行 npm run build -- --baseline");
   }
   const dir = mkdtempSync(path.join(work, "bench-"));
   const exe = path.join(dir, "Fixture.exe");

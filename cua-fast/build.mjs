@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { stopRunningDriverProcesses } from "../src/services/driver-config.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const upstream = "3ba6c9dff63e38084324306f23fd27513381f1be";
@@ -62,9 +63,13 @@ function verifyVariant(fast) {
   if (!description.includes(expected)) throw new Error("驱动版本不符，请检查 Cargo 构建缓存");
 }
 
-/** 先逐字节校验暂存副本，再一次替换目标；正在运行的 EXE 不会被强制关闭。 */
+/** 先逐字节校验暂存副本，替换前若检测到旧驱动正在运行则直接关闭，再一次替换目标。 */
 function publish(to, fast) {
   verifyVariant(fast);
+  const stoppedPids = stopRunningDriverProcesses(to);
+  if (stoppedPids.length > 0) {
+    console.log("已自动关闭占用中的旧驱动进程 PID:", stoppedPids.join(", "));
+  }
   const temp = to + "." + process.pid + ".tmp";
   fs.copyFileSync(driver, temp, fs.constants.COPYFILE_EXCL);
   try {

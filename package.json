@@ -9,7 +9,10 @@
     "bench": "node cua-fast/benchmark.mjs",
     "check": "node bin/cua-cli.js --check",
     "tools": "node bin/cua-cli.js --tools",
-    "call": "node bin/cua-cli.js --call"
+    "call": "node bin/cua-cli.js --call",
+    "setup": "node src/cli/setup-agents.js",
+    "setup:status": "node src/cli/setup-agents.js --status",
+    "setup:uninstall": "node src/cli/setup-agents.js --uninstall"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1"

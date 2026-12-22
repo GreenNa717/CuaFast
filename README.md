@@ -9,6 +9,7 @@ Windows x64 原生桌面操控驱动（独立项目，已从 `ChromeAgentBridge`
 - `dist/cua-work/`：编译工作目录、Cargo 缓存与原版基线 `baseline.exe`（可按需清理）。
 - `cua-fast/`：性能补丁 `driver.patch`、构建脚本 `build.mjs` 与双版本对比测速 `benchmark.mjs`。
 - `cua/`：独立克隆的上游 `trycua/cua` 源码仓库（锁定提交 `3ba6c9dff63e38084324306f23fd27513381f1be`）。
+- `src/`：模块化一键接入与配置代码（含配置层、`/cua` 技能与路由规则模板、文件与驱动服务、多 Agent 适配器与 CLI 入口）。
 - `bin/cua-cli.js`：命令行直调入口，输出 JSON。
 
 ## 常用命令
@@ -16,6 +17,11 @@ Windows x64 原生桌面操控驱动（独立项目，已从 `ChromeAgentBridge`
 ```powershell
 # 安装依赖（仅用于命令行与对比测速）
 npm install
+
+# 一键接入本机所有已安装的 Agent（写入 MCP、全局路由规则、/cua 技能，并开启后台静默设置）
+npm run setup
+npm run setup:status
+npm run setup:uninstall
 
 # 检查驱动与 MCP 握手
 npm run check
