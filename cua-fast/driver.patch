@@ -811,10 +811,10 @@ index 0000000..2a5e12c
 +    }
 +}
 diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/image_utils.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/image_utils.rs
-index 5064c8c..80e6f69 100644
+index 5064c8c..106e6b7 100644
 --- a/libs/cua-driver/rust/crates/cua-driver-core/src/image_utils.rs
 +++ b/libs/cua-driver/rust/crates/cua-driver-core/src/image_utils.rs
-@@ -716,4 +716,145 @@ mod tests {
+@@ -716,4 +716,147 @@ mod tests {
          decoder.read_image(&mut decoded).unwrap();
          assert_eq!(decoded, vec![30u8, 20, 10, 40]); // RGBA: R=30, G=20, B=10, A=40
      }
@@ -879,7 +879,7 @@ index 5064c8c..80e6f69 100644
 +
 +    for dy in 0..box_h {
 +        for dx in 0..box_w {
-+            blend_pixel(img, bx + dx, by + dy, [18, 22, 28], 0.78);
++            blend_pixel(img, bx + dx, by + dy, [18, 22, 28], 0.58);
 +        }
 +    }
 +
@@ -912,16 +912,18 @@ index 5064c8c..80e6f69 100644
 +    }
 +
 +    let major = step * 2;
-+    // 1. 绘制竖向网格线与顶部 X 坐标标尺
++    // 1. 绘制竖向网格线与顶部 X 坐标标尺（自动避开左上角工具栏和右上角最小化/最大化/关闭按钮区）
 +    let mut x = step;
 +    while x < w {
 +        let is_major = x % major == 0;
 +        let color = if is_major { [220, 48, 48] } else { [225, 80, 60] };
-+        let alpha = if is_major { 0.55 } else { 0.32 };
++        let alpha = if is_major { 0.50 } else { 0.28 };
 +        for y in 0..h {
 +            blend_pixel(&mut img, x, y, color, alpha);
 +        }
-+        draw_coordinate_label(&mut img, x.saturating_add(2), 2, x);
++        let avoid_title_buttons = x <= 110 || x.saturating_add(48) >= w.saturating_sub(150);
++        let label_y = if avoid_title_buttons && h > 48 { 32 } else { 2 };
++        draw_coordinate_label(&mut img, x.saturating_add(2), label_y, x);
 +        x = x.saturating_add(step);
 +    }
 +
@@ -930,7 +932,7 @@ index 5064c8c..80e6f69 100644
 +    while y < h {
 +        let is_major = y % major == 0;
 +        let color = if is_major { [220, 48, 48] } else { [225, 80, 60] };
-+        let alpha = if is_major { 0.55 } else { 0.32 };
++        let alpha = if is_major { 0.50 } else { 0.28 };
 +        for px_x in 0..w {
 +            blend_pixel(&mut img, px_x, y, color, alpha);
 +        }
@@ -1329,10 +1331,10 @@ index bdd1e86..2bbc367 100644
      }
  
 diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/recording_tools.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/recording_tools.rs
-index 736b712..da89e5c 100644
+index 736b712..a212aa6 100644
 --- a/libs/cua-driver/rust/crates/cua-driver-core/src/recording_tools.rs
 +++ b/libs/cua-driver/rust/crates/cua-driver-core/src/recording_tools.rs
-@@ -133,14 +133,29 @@ impl Tool for StartRecordingTool {
+@@ -133,14 +133,33 @@ impl Tool for StartRecordingTool {
                      },
                      "record_video": {
                          "type": "boolean",
@@ -1367,10 +1369,33 @@ index 736b712..da89e5c 100644
 +                        "type": "integer",
 +                        "minimum": 0,
 +                        "description": "0-based display index when video_target is 'display'."
++                    },
++                    "persist": {
++                        "type": "boolean",
++                        "description": "Keep recording alive after short-lived CLI/caller disconnect until stop_recording is called. Defaults to true for CLI calls."
                      },
                      "state_timeout_ms": {
                          "type": "integer",
-@@ -206,12 +221,30 @@ impl Tool for StartRecordingTool {
+@@ -190,10 +209,14 @@ impl Tool for StartRecordingTool {
+             return ToolResult::error("`output_dir` is required.");
+         }
+         let record_video = args.bool_or("record_video", false);
+-        // Daemon-injected ownership key (absent for one-shot CLI / anonymous
+-        // sessions). Stamps the recording so a session-scoped teardown
+-        // (session_end) only stops the recording its own session started.
+-        let owner = args.opt_str("_session_id");
++        // CLI 短连接（`cli-*`）或显式 `persist: true` 时不把录屏归属绑定到短连接，
++        // 避免命令行 `cua-driver call start_recording` 刚返回退出就立刻触发自动停录。
++        let raw_owner = args.opt_str("_session_id");
++        let is_cli_owner = raw_owner
++            .as_deref()
++            .is_some_and(|s| s.starts_with("cli-") || s.starts_with("cli:"));
++        let persist = args.bool_or("persist", is_cli_owner);
++        let owner = if persist { None } else { raw_owner };
+ 
+         let state_budget = args.bool_or("include_accessibility_tree", true).then(|| {
+             crate::recording::StateCaptureBudget {
+@@ -206,12 +229,30 @@ impl Tool for StartRecordingTool {
              Err(message) => return ToolResult::error(message),
          };
  
@@ -1402,7 +1427,32 @@ index 736b712..da89e5c 100644
          ) {
              Ok(()) => {
                  let state = self.session.current_state();
-@@ -607,6 +640,7 @@ fn recording_state_json(state: &RecordingState) -> Value {
+@@ -292,6 +333,7 @@ impl Tool for StopRecordingTool {
+     async fn invoke(&self, _args: Value) -> ToolResult {
+         // Manual stop tears down whatever recording is live. Session-scoped
+         // teardown is the registry-owned session-end hook's `StopBy::Owner`.
++        let was_enabled = self.session.current_state().enabled;
+         match self.session.stop(StopBy::Anyone) {
+             Ok(()) => {
+                 let state = self.session.current_state();
+@@ -300,8 +342,14 @@ impl Tool for StopRecordingTool {
+                     .as_deref()
+                     .map(|p| format!(" (video → {p})"))
+                     .unwrap_or_default();
+-                ToolResult::text(format!("✅ Recording stopped.{video_note}"))
+-                    .with_structured(recording_state_json(&state))
++                let mut structured = recording_state_json(&state);
++                structured["already_stopped"] = json!(!was_enabled);
++                let text = if was_enabled {
++                    format!("✅ Recording stopped.{video_note}")
++                } else {
++                    format!("⚠️ Recording was already stopped earlier.{video_note}")
++                };
++                ToolResult::text(text).with_structured(structured)
+             }
+             Err(e) => ToolResult::error(format!("Failed to stop recording: {e}")),
+         }
+@@ -607,6 +655,7 @@ fn recording_state_json(state: &RecordingState) -> Value {
          // proxy-exit teardown drives ownership via the daemon `session_end`
          // signal rather than reading this back.
          "owner": state.owner,
@@ -1806,7 +1856,7 @@ index 72081ec..1c6d3e7 100644
 +    factory.start_with_region(output_path, region)
  }
 diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/video_ffmpeg.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/video_ffmpeg.rs
-index 27deead..5fee8ff 100644
+index 27deead..7b6cf20 100644
 --- a/libs/cua-driver/rust/crates/cua-driver-core/src/video_ffmpeg.rs
 +++ b/libs/cua-driver/rust/crates/cua-driver-core/src/video_ffmpeg.rs
 @@ -26,13 +26,22 @@ use std::process::{Command, Stdio};
@@ -1852,7 +1902,24 @@ index 27deead..5fee8ff 100644
  
          // yuv420p needs even dimensions; pad rather than crop so the full
          // display stays in frame on odd resolutions (e.g. 1512×949 Win11).
-@@ -303,7 +312,7 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
+@@ -100,6 +109,7 @@ impl FfmpegVideoBackend {
+             .stdout(Stdio::null())
+             .stderr(Stdio::piped());
+ 
++        let started_at = Instant::now();
+         let mut child = ManagedChild::builder()
+             .kill_with_owner()
+             .reap_on_drop()
+@@ -146,7 +156,7 @@ impl FfmpegVideoBackend {
+         Ok(FfmpegVideoBackend {
+             child,
+             output_path,
+-            started_at: Instant::now(),
++            started_at,
+             stderr_thread,
+         })
+     }
+@@ -303,7 +313,7 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
      None
  }
  
@@ -1861,7 +1928,7 @@ index 27deead..5fee8ff 100644
      let framerate = "30";
  
      #[cfg(target_os = "windows")]
-@@ -313,13 +322,24 @@ fn platform_input_args(cmd: &mut Command) {
+@@ -313,13 +323,24 @@ fn platform_input_args(cmd: &mut Command) {
              .arg("-framerate")
              .arg(framerate)
              .arg("-draw_mouse")
@@ -1995,6 +2062,29 @@ index 2ae2431..3d1f6fb 100644
  #[cfg(test)]
  mod duplication_crop_tests {
      use super::{crop_bgra, FrameGeometry};
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/input/keyboard.rs b/libs/cua-driver/rust/crates/platform-windows/src/input/keyboard.rs
+index aa0db7d..405737f 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/input/keyboard.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/input/keyboard.rs
+@@ -951,6 +951,18 @@ fn with_confirmed_foreground<T>(
+     body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget, &mut TypingTurn) -> Result<T>,
+ ) -> Result<T> {
+     let previous = unsafe { GetForegroundWindow() };
++    // 若当前前台窗口已是目标主窗口同进程的可见关联悬浮弹窗（如 Axure 颜色选择器、下拉面板），
++    // 保留该弹窗的焦点，不要强行把前台切回主窗口导致弹窗失焦或输入丢失。
++    let effective_target = if !previous.0.is_null()
++        && previous != target
++        && crate::win32::capture_foreground_target(target.0 as usize as u64).is_some_and(|ft| {
++            foreground_matches_target_or_owned_window(ft, previous.0 as usize as u64)
++        }) {
++        previous
++    } else {
++        target
++    };
++    let target = effective_target;
+     let _ = unsafe { crate::input::force_foreground_assisted(target) };
+     if !wait_for_exact_foreground(target, Duration::from_millis(500)) {
+         let actual = unsafe { GetForegroundWindow() };
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/lib.rs b/libs/cua-driver/rust/crates/platform-windows/src/lib.rs
 index 65bbd11..240a3cf 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/lib.rs
@@ -2042,7 +2132,7 @@ index 98bb2e7..c58f2dd 100644
  
  /// Spin up the overlay on a dedicated thread (STA for Win32 message loop).
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/recording_hooks.rs b/libs/cua-driver/rust/crates/platform-windows/src/recording_hooks.rs
-index db28f76..1fdf767 100644
+index db28f76..aa22fea 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/recording_hooks.rs
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/recording_hooks.rs
 @@ -45,6 +45,79 @@ pub(crate) fn install() {
@@ -2125,7 +2215,7 @@ index db28f76..1fdf767 100644
  }
  
  #[cfg(target_os = "windows")]
-@@ -128,12 +201,28 @@ pub fn app_state_json_for(
+@@ -128,12 +201,30 @@ pub fn app_state_json_for(
      }
      let pid = u32::try_from(pid?).ok()?;
      let hwnd = resolve_window_for_recording(window_id, Some(pid.into()))?;
@@ -2144,6 +2234,7 @@ index db28f76..1fdf767 100644
 +        });
 +        return serde_json::to_vec_pretty(&payload).ok();
 +    }
++    let walk_started = std::time::Instant::now();
      let mut walk = cua_driver_core::walk_budget::WalkBudget::new(
          budget.timeout_ms,
          crate::uia::DEFAULT_MAX_TOTAL_ELEMENTS,
@@ -2151,10 +2242,11 @@ index db28f76..1fdf767 100644
      let mut result =
          crate::uia::walk_tree_budgeted(hwnd, None, crate::uia::DEFAULT_MAX_DEPTH, &mut walk);
 +    let outcome = walk.outcome();
++    let walk_elapsed_ms = walk_started.elapsed().as_millis() as u64;
      let kind = if result.nodes.iter().any(|node| node.msaa_role.is_some()) {
          SnapshotKind::Msaa
      } else {
-@@ -145,13 +234,24 @@ pub fn app_state_json_for(
+@@ -145,13 +236,27 @@ pub fn app_state_json_for(
          .iter()
          .filter(|n| n.element_index.is_some())
          .count();
@@ -2163,6 +2255,9 @@ index db28f76..1fdf767 100644
 +        Some(cua_driver_core::walk_budget::WalkStop::Timeout)
 +    ) {
 +        crate::uia_breaker::UiaCircuitBreaker::global().record_failure(hwnd, "uia_timeout");
++    } else if walk_elapsed_ms > budget.timeout_ms.saturating_add(150) {
++        crate::uia_breaker::UiaCircuitBreaker::global()
++            .record_failure(hwnd, "uia_slow_over_budget");
 +    } else if element_count == 0 && result.nodes.is_empty() {
 +        crate::uia_breaker::UiaCircuitBreaker::global()
 +            .record_failure(hwnd, "empty_actionable_tree");
@@ -2180,6 +2275,39 @@ index db28f76..1fdf767 100644
      serde_json::to_vec_pretty(&payload).ok()
  }
  
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs
+index 8b35a1d..c805049 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs
+@@ -222,6 +222,7 @@ impl Tool for ClickTool {
+                     "modifier": cua_driver_core::tool_schema::modifier_schema(),
+                     "from_zoom":{"type":"boolean","description":"When true, x and y are pixel coordinates in the last `zoom` image for this pid. The driver maps them back to window coords."},
+                     "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Coordinate frame (default \"window\"). Pass \"desktop\" with x,y and no pid/window_id for a screen-absolute click in get_desktop_state coordinates."},
++                    "coordinate_only":{"type":"boolean","description":"Optional. When true with x,y pixel coordinates, skips UIA hit-test Invoke and dispatches directly via coordinate input (useful for Qt/WeChat/custom-drawn lists where UIA Invoke is a silent no-op). Default false."},
+                     "delivery_mode": crate::input::delivery::delivery_mode_schema()
+                 },"additionalProperties":false
+             }),
+@@ -1223,7 +1224,19 @@ impl Tool for ClickTool {
+                     Err(error) => ToolResult::error(format!("Task error: {error}")),
+                 };
+             }
+-            let use_uia = (btn == "left" || btn == "middle") && count == 1;
++            let coordinate_only = args
++                .get("coordinate_only")
++                .and_then(Value::as_bool)
++                .unwrap_or(false);
++            let is_qt_or_wechat = {
++                let cls = crate::input::delivery::read_class_name(hwnd);
++                cls.starts_with("Qt") || cls.contains("MMUIRender")
++            };
++            // Qt / 微信 4.x 等自绘列表的 UIA Invoke 经常返回 S_OK 但毫无效果，跳过 UIA 劫持直接走坐标通路。
++            let use_uia = !coordinate_only
++                && !is_qt_or_wechat
++                && (btn == "left" || btn == "middle")
++                && count == 1;
+             if use_uia {
+                 let outcome = tokio::task::spawn_blocking({
+                     let admitted = admitted.clone();
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/get_screen_size.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/get_screen_size.rs
 index f9e040c..be47078 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/tools/get_screen_size.rs
@@ -2233,7 +2361,7 @@ index f9e040c..be47078 100644
      }
  }
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs
-index 8840d9b..82388f4 100644
+index 8840d9b..b9cbc8b 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs
 @@ -257,6 +257,32 @@ const UIA_WALK_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_m
@@ -2433,13 +2561,14 @@ index 8840d9b..82388f4 100644
              let tree_task = tokio::task::spawn_blocking(move || {
                  let mut budget =
                      cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements);
-@@ -540,9 +602,39 @@ impl Tool for GetWindowStateTool {
+@@ -540,9 +602,47 @@ impl Tool for GetWindowStateTool {
              let started = std::time::Instant::now();
              let deadline = std::time::Duration::from_millis(timeout_ms) + UIA_WALK_BACKSTOP_GRACE;
              match tokio::time::timeout(deadline, tree_task).await {
 -                Ok(Ok(tree)) => Some(tree),
 +                Ok(Ok(tree)) => {
-+                    // 按本次遍历结果更新窗口级 UIA 熔断器状态（无 query 过滤时判断全树有效性）。
++                    // 按本次遍历结果更新窗口级 UIA 熔断器状态：
++                    // 除超时和空树外，若像 Axure 这类自绘软件单次遍历实际耗时超预算（如 > timeout_ms）连续 2 次，也自动熔断。
 +                    let actionable_count = tree
 +                        .0
 +                        .nodes
@@ -2450,10 +2579,17 @@ index 8840d9b..82388f4 100644
 +                        tree.2.stop,
 +                        Some(cua_driver_core::walk_budget::WalkStop::Timeout)
 +                    );
++                    let elapsed_ms = started.elapsed().as_millis() as u64;
++                    let slow_over_budget = elapsed_ms > timeout_ms.saturating_add(150);
 +                    if is_timeout {
 +                        breaker_status = Some(
 +                            crate::uia_breaker::UiaCircuitBreaker::global()
 +                                .record_failure(hwnd, "uia_timeout"),
++                        );
++                    } else if slow_over_budget {
++                        breaker_status = Some(
++                            crate::uia_breaker::UiaCircuitBreaker::global()
++                                .record_failure(hwnd, "uia_slow_over_budget"),
 +                        );
 +                    } else if actionable_count == 0 && query.is_none() {
 +                        breaker_status = Some(
@@ -2474,7 +2610,7 @@ index 8840d9b..82388f4 100644
                      let class = crate::input::delivery::read_class_name(hwnd);
                      let walk = cua_driver_core::walk_budget::WalkOutcome::timed_out(
                          timeout_ms,
-@@ -567,45 +659,55 @@ impl Tool for GetWindowStateTool {
+@@ -567,45 +667,55 @@ impl Tool for GetWindowStateTool {
          } else {
              None
          };
@@ -2566,7 +2702,7 @@ index 8840d9b..82388f4 100644
              match tokio::time::timeout(UIA_SCREENSHOT_TIMEOUT, blocking).await {
                  Ok(join_result) => join_result
                      .map_err(|e| anyhow::anyhow!("task panic: {e}"))
-@@ -616,15 +718,40 @@ impl Tool for GetWindowStateTool {
+@@ -616,15 +726,66 @@ impl Tool for GetWindowStateTool {
                          "window capture did not finish within {}s",
                          UIA_SCREENSHOT_TIMEOUT.as_secs()
                      )),
@@ -2606,12 +2742,38 @@ index 8840d9b..82388f4 100644
 +                    }
 +                }
 +                if !popups_meta.is_empty() {
-+                    structured["popups"] = json!(popups_meta);
++                    // 为每个关联弹窗补齐缩放后的 `screenshot_frame`，与点击坐标系 1:1 对齐。
++                    let mut enriched = popups_meta;
++                    if let (Some((orig_x, orig_y)), Some((_, _, w, _, native_w, _, _))) = (
++                        crate::capture::window_capture_origin(hwnd),
++                        screenshot_opt.as_ref(),
++                    ) {
++                        let scale = if *native_w > 0 {
++                            f64::from(*w) / f64::from(*native_w)
++                        } else {
++                            1.0
++                        };
++                        for item in &mut enriched {
++                            if let Some(bounds) = item.get("bounds").cloned() {
++                                let bx = bounds["x"].as_i64().unwrap_or(0) - i64::from(orig_x);
++                                let by = bounds["y"].as_i64().unwrap_or(0) - i64::from(orig_y);
++                                let bw = bounds["width"].as_i64().unwrap_or(0).max(0);
++                                let bh = bounds["height"].as_i64().unwrap_or(0).max(0);
++                                item["screenshot_frame"] = json!({
++                                    "x": (bx as f64 * scale).round() as i64,
++                                    "y": (by as f64 * scale).round() as i64,
++                                    "w": (bw as f64 * scale).round() as i64,
++                                    "h": (bh as f64 * scale).round() as i64,
++                                });
++                            }
++                        }
++                    }
++                    structured["popups"] = json!(enriched);
 +                }
                  let screenshot_scale = screenshot_opt
                      .as_ref()
                      .map(|(_, _, w, _, native_w, _, _)| *native_w as f64 / *w as f64);
-@@ -653,7 +780,6 @@ impl Tool for GetWindowStateTool {
+@@ -653,7 +814,6 @@ impl Tool for GetWindowStateTool {
                      // native walk cannot prove absence in that projection.
                      structured["elements_complete"] =
                          json!(tr.elements_complete && !observation_only);
@@ -2619,7 +2781,7 @@ index 8840d9b..82388f4 100644
                      walk.apply(&mut structured);
  
                      let (snapshot_id, replaced) = (!observation_only)
-@@ -686,6 +812,7 @@ impl Tool for GetWindowStateTool {
+@@ -686,6 +846,7 @@ impl Tool for GetWindowStateTool {
                          query.as_deref(),
                          &tr.tree_markdown,
                      );
@@ -2627,7 +2789,7 @@ index 8840d9b..82388f4 100644
                      // Screenshot pixels: the capture's top-left is the DWM
                      // bitmap origin (the inverse of the pixel tools'
                      // `bitmap_to_screen`), downsized by delivered/native.
-@@ -702,7 +829,7 @@ impl Tool for GetWindowStateTool {
+@@ -702,7 +863,7 @@ impl Tool for GetWindowStateTool {
                      };
                      structured["total_element_count"] = json!(count);
                      structured["returned_element_count"] = json!(elements.len());
@@ -2636,7 +2798,7 @@ index 8840d9b..82388f4 100644
                      cua_driver_core::element_query::publish_observations(
                          &mut structured,
                          build_observations(&tr.nodes),
-@@ -904,7 +1031,7 @@ impl Tool for GetWindowStateTool {
+@@ -904,7 +1065,7 @@ impl Tool for GetWindowStateTool {
  
                  cua_driver_core::window_inspection::mark_browser_chrome_capture_coverage(
                      &mut structured,
@@ -2645,7 +2807,7 @@ index 8840d9b..82388f4 100644
                          cua_driver_core::window_inspection::BrowserChromeCaptureCoverage::NotObservable,
                      ),
                  );
-@@ -955,18 +1082,30 @@ impl Tool for GetWindowStateTool {
+@@ -955,18 +1116,30 @@ impl Tool for GetWindowStateTool {
      }
  }
  
@@ -2683,6 +2845,30 @@ index 8840d9b..82388f4 100644
      // T3 Code feature-detects the preview mode from this schema property.
      #[test]
      fn display_only_is_advertised() {
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/hotkey.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/hotkey.rs
+index f1579b4..2bd1b21 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/hotkey.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/hotkey.rs
+@@ -389,8 +389,18 @@ impl Tool for HotkeyTool {
+         } else {
+             EventKind::Keystroke
+         };
++        // WinForms / Qt / 微信自绘窗体在后台 PostMessage 模式下不更新全局修饰键状态，
++        // 容易把 Ctrl+A 退化成输入裸字母 'a' 污染画布文本；提前返回 background_unavailable 要求切前台。
++        let custom_framework_drops_bg_combo = has_modifiers && {
++            let cls = crate::input::delivery::read_class_name(hwnd);
++            cls.starts_with("WindowsForms")
++                || cls.starts_with("Qt")
++                || cls.contains("MMUIRender")
++        };
+         if delivery.is_background()
+-            && (px_focus || crate::input::delivery::would_be_silently_dropped(hwnd, event_kind))
++            && (px_focus
++                || custom_framework_drops_bg_combo
++                || crate::input::delivery::would_be_silently_dropped(hwnd, event_kind))
+         {
+             // macOS-aligned: a `background` hotkey never fronts. This combo would
+             // be silently dropped (VCL/classic-Win32 TranslateAccelerator, or
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs
 index 78ce893..1aadcd9 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs
@@ -2785,6 +2971,54 @@ index 2b12c55..f9e3857 100644
          ToolResult::text(lines.join("\n")).with_structured(structured)
      }
  }
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/set_value.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/set_value.rs
+index 1199444..e869e8f 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/set_value.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/set_value.rs
+@@ -164,6 +164,22 @@ impl Tool for SetValueTool {
+                                 vp.SetValue(&BSTR::from(value.as_str()))
+                             });
+                         if set.is_ok() {
++                            // 回读校验：若目标写入非空但非密码框回读却为空，说明控件吞掉了 SetValue（如部分文件框 ComboBox）。
++                            let is_password = unsafe { elem.CurrentIsPassword() }
++                                .map(|b| b.as_bool())
++                                .unwrap_or(false);
++                            if !value.is_empty() && !is_password {
++                                if let Ok(current) = unsafe { vp.CurrentValue() } {
++                                    let readback = current.to_string();
++                                    if readback.is_empty() {
++                                        anyhow::bail!(
++                                            "set_value: ValuePattern.SetValue on [{idx}] read back empty \
++                                             after writing '{value}'. Use click + hotkey([\"ctrl\",\"a\"]) + \
++                                             type_text with delivery_mode:\"foreground\" instead."
++                                        );
++                                    }
++                                }
++                            }
+                             return Ok(if is_combo {
+                                 SetValueRoute::ComboValuePattern
+                             } else {
+@@ -290,6 +306,20 @@ fn win32_combo_set_value_result(
+         format!("✅ The {kind} [{idx}] already reads '{seen}'; nothing was sent.")
+     } else if verified {
+         format!("✅ Set the {kind} [{idx}] to '{seen}' ({how}); read back '{seen}'.")
++    } else if !value.is_empty() && seen.is_empty() {
++        // 严禁把“清空输入框”假报成功：目标非空而回读为空串时直接返回错误与降级提示。
++        let message = format!(
++            "set_value: writing '{value}' to {kind} [{idx}] ({how}) left the field empty \
++             (read back ''). Retry with click + hotkey([\"ctrl\",\"a\"]) + type_text \
++             (delivery_mode:\"foreground\")."
++        );
++        return ToolResult::error(message).with_structured(json!({
++            "code": "set_value_readback_mismatch",
++            "effect": "none",
++            "expected": value,
++            "actual": seen,
++            "suggestion": "click + ctrl+a + type_text with delivery_mode:foreground",
++        }));
+     } else {
+         format!(
+             "Sent '{value}' to the {kind} [{idx}] ({how}), but it reads back '{seen}' \
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/uia/mod.rs b/libs/cua-driver/rust/crates/platform-windows/src/uia/mod.rs
 index 5b5efbe..3d1ae0e 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/uia/mod.rs
@@ -3042,10 +3276,16 @@ index 0000000..23661ed
 +    }
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/win32/windows.rs b/libs/cua-driver/rust/crates/platform-windows/src/win32/windows.rs
-index 3d66c60..a601600 100644
+index 3d66c60..afdcaf3 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/win32/windows.rs
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/win32/windows.rs
-@@ -343,6 +343,11 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
+@@ -338,11 +338,16 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
+     unsafe { GetWindowTextW(native, &mut buf) };
+     let title_len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+     let title = String::from_utf16_lossy(&buf[..title_len]);
+-    if title.trim().is_empty() {
++    if title.trim().is_empty() || title.starts_with("Cua.AgentCursorOverlay.") {
+         return None;
      }
      let minimized = unsafe { IsIconic(native) }.as_bool();
      let (x, y, width, height) = get_window_bounds(native);
@@ -3066,7 +3306,15 @@ index 3d66c60..a601600 100644
          minimized,
      })
  }
-@@ -410,6 +415,12 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+@@ -403,13 +408,19 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+         String::from_utf16_lossy(&buf[..len])
+     };
+-    if title.trim().is_empty() {
++    if title.trim().is_empty() || title.starts_with("Cua.AgentCursorOverlay.") {
+         return TRUE;
+     }
+ 
      // Get bounds — prefer DWM extended frame bounds (includes shadow), fallback to GetWindowRect.
      let (x, y, w, h) = get_window_bounds(hwnd);
  
