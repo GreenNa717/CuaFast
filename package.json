@@ -1,0 +1,17 @@
+{
+  "name": "cua-fast",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Windows 原生桌面操控驱动 Cua Fast（独立于 ChromeAgentBridge）：性能补丁构建、对比测速与 MCP/CLI 入口",
+  "type": "module",
+  "scripts": {
+    "build": "node cua-fast/build.mjs",
+    "bench": "node cua-fast/benchmark.mjs",
+    "check": "node bin/cua-cli.js --check",
+    "tools": "node bin/cua-cli.js --tools",
+    "call": "node bin/cua-cli.js --call"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1"
+  }
+}
