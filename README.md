@@ -15,7 +15,7 @@ Windows x64 原生高速桌面操控驱动（独立项目），基于 `trycua/cu
 2. **后台静默、跨进程多光标排队锁与安全护栏**
    - 默认采用 `delivery_mode: "background"`（UIA / PostMessage），不切前台、不抢物理鼠标，支持多窗口真并行。
    - 必须走 `foreground`（`SendInput`）的单步或整段 `run_steps` 自动通过**进程内 FIFO 事务锁 + Windows 系统级命名互斥锁（`Local\CuaFast.ForegroundLock.v1`）**双重排队，即使 Antigravity、Claude Code、Cursor 各自启动独立驱动进程也不会互抢焦点或串字。
-   - 内置**用户动鼠标自动让路**（前台动作发现物理鼠标正在被用户移动超过 8px 时自动暂停等待，待用户停手 1200 ms 后无缝继续；批量前台动作结束后自动把焦点与物理鼠标瞬间归还原位）与**全局一键急停**（按 `Ctrl + Alt + Pause` / `Ctrl + Alt + F12` 或在控制面板一键急停，毫秒级刹停正在运行的批处理）。
+   - 内置**用户动鼠标自动让路**（前台动作发现物理鼠标正在被用户移动超过 8px 时自动暂停等待，待用户停手 1200 ms 后无缝继续；批量前台动作结束后自动把焦点与物理鼠标瞬间归还原位）与**全局一键急停**（按 `Ctrl + Alt + Pause` / `Ctrl + Alt + F12` 毫秒级刹停正在运行的批处理）。
 3. **无痕粘贴、文件框修复、局部区域截图与动作变化检测**
    - `type_text` 前台路径新增**无痕剪贴板粘贴**（自动备份原剪贴板纯文本 → `Ctrl+V` 瞬时输入 → 立刻还原，绝不覆盖图片/文件剪贴板；中文或 >=24 字符自动开启，支持显式 `paste: true/false`）。
    - 修复 Windows 原生“另存为/打开”对话框 `ComboBoxEx32` 填值易被清空的问题，自动定位内嵌 `Edit` 并做回读兜底校验。
@@ -28,9 +28,8 @@ Windows x64 原生高速桌面操控驱动（独立项目），基于 `trycua/cu
 5. **Windows 基础体验修复与工具按需分层**
    - `get_screen_size` 完整上报主屏、虚拟桌面及全部显示器坐标与缩放比；`list_windows` 过滤 `1×1` 隐藏幽灵窗与 DWM 隐身窗，清理冗余 `_legacy_windows` 与 macOS 文案；修正静态/只读控件误标 `set_value`；修复 `CUA_DRIVER_RS_HOME` / `CUA_HOME` 对 `config.json` 的彻底隔离。
    - MCP 工具列表默认采用 `core` 分层（18 个核心工具，含 `run_steps` 与 `run_script`），Schema 体积减少 **51.5%**，可通过 `--profile` 或 `CUA_DRIVER_TOOL_PROFILE` 按需开启扩展工具。
-6. **跨 Agent 一键接入、极简本地控制面板与管理员提权守护**
-   - 内置模块化适配器，一键向 **Antigravity、Claude Code、Codex、Cursor** 及 `~/.agents/skills` 同步 MCP 配置、全局路由规则、`/cua` 技能与驱动后台静默设置。
-   - 新增 `npm run panel` 极简本地控制面板（`http://127.0.0.1:47821`），支持查看运行进程、一键切换静默/多光标显示、一键触发/解除全局急停与主题切换。
+6. **跨 Agent 一键接入与管理员提权守护**
+   - 内置模块化适配器，一键向 **Antigravity、Claude Code、Codex、Cursor** 及 `~/.agents/skills` 同步 MCP 配置、全局路由规则、`/cua` 技能与驱动后台静默设置，让各 Agent 自动感知并主动调用全部高速与安全能力。
    - 新增 `npm run daemon:admin` 一键 UAC 管理员提权守护进程入口，突破 Windows UIPI 限制操控任务管理器、管理员终端与高权限安装向导。
 
 ---
@@ -56,7 +55,7 @@ Windows x64 原生高速桌面操控驱动（独立项目），基于 `trycua/cu
 - `dist/cua-fast/cua-driver.exe`：编译好的加速版 Windows x64 驱动（stdio MCP / daemon 服务）。
 - `dist/cua-fast/mcp.json` / `codex.toml`：可直接复用的 MCP 客户端配置模板。
 - `cua-fast/`：核心性能与架构补丁 `driver.patch`、隔离构建脚本 `build.mjs`、双版本测速 `benchmark.mjs` 与测试窗体 `Fixture.cs`。
-- `src/`：分层解耦的 Node 服务与工具源码（`config/`、`templates/`、`services/`、`adapters/`、`cli/` 及独立前端 `web/`）。
+- `src/`：分层解耦的 Node 服务与一键接入源码（`config/`、`templates/`、`services/`、`adapters/`、`cli/`）。
 - `bin/cua-cli.js`：命令行直调 MCP 入口，输出 JSON。
 - `cua/`：锁定提交的上游 `trycua/cua` 只读参考仓库（补丁仅作用于隔离副本，不污染上游源码）。
 - `AGENTS.md`：本项目长期开发与提交流程规范。
@@ -74,9 +73,7 @@ npm run setup
 npm run setup:status
 npm run setup:uninstall
 
-# 本地极简控制面板与管理员提权守护（操控高权限软件）
-npm run panel                       # 启动本地控制面板（http://127.0.0.1:47821）
-npm run panel -- --open             # 启动并自动在浏览器打开
+# 管理员提权守护（仅需操控任务管理器等高权限软件时使用）
 npm run daemon:admin                # 一键以管理员权限（UAC）启动共享常驻守护进程
 npm run daemon:status               # 查看运行中的驱动进程与急停状态
 npm run daemon:stop                 # 停止本机所有运行中的本项目驱动进程
@@ -110,7 +107,7 @@ npm run bench
 | 无痕剪贴板粘贴 | `type_text({ paste: true/false })` 或 `CUA_DRIVER_AUTO_PASTE` | 前台输入中文或长文本（>=24 字符）默认自动备份原剪贴板 → `Ctrl+V` → 立即还原；设 `0` 可关闭自动触发 |
 | 跨进程前台锁 | `CUA_DRIVER_CROSS_PROCESS_LOCK` | 默认开启（`1`），使用 Windows 命名互斥锁跨多驱动进程排队；设 `0` 关闭 |
 | 用户动鼠标让路 | `CUA_DRIVER_USER_YIELD` / `CUA_DRIVER_USER_YIELD_MAX_MS` | 默认开启（`1`），检测到用户移动鼠标超过 8px 时自动礼让至停手 1200ms，最长等待默认 `8000` ms；批量前台结束后自动归还鼠标原位 |
-| 全局一键急停 | `Ctrl+Alt+Pause` / `Ctrl+Alt+F12` 或 `CUA_DRIVER_EMERGENCY_STOP` | 实时刹停当前与后续自动化操作（也支持控制面板一键急停/恢复）；设 `0` 关闭 |
+| 全局一键急停 | `Ctrl+Alt+Pause` / `Ctrl+Alt+F12` 或 `CUA_DRIVER_EMERGENCY_STOP` | 实时刹停当前与后续自动化操作（也支持 `~/.cua-driver/emergency_stop.flag` 标记文件）；设 `0` 关闭 |
 | 坐标网格截图 | `get_window_state({ grid: true, grid_step: 100 })` | `grid_step` 范围 `25..=500`，坐标与 `click`/`drag` 严格 1:1 对齐 |
 | 悬浮弹窗合成 | `get_window_state({ include_popups: true })` | 将同进程可见悬浮弹窗/菜单合成到主窗口截图中并返回 `popups` 元数据 |
 | 强制重探 UIA | `get_window_state({ force_uia_refresh: true })` | 重置该窗口的 UIA 熔断器并强制重新遍历 |

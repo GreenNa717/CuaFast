@@ -1,10 +1,10 @@
 /**
  * 驱动运行态观测、急停标记控制与管理员提权守护服务模块（服务层）
  *
- * 集中封装面向本机 Windows 环境的系统级操作，保持与 CLI 和 Web 控制面板完全解耦：
+ * 集中封装面向本机 Windows 环境的系统级管理能力，供命令行入口与自动化脚本复用：
  * 1. 查询当前驱动主目录（遵循 `CUA_DRIVER_RS_HOME` / `CUA_HOME` 隔离）与配置文件路径
  * 2. 读写全局急停标记文件 `emergency_stop.flag`（跨所有驱动进程即时生效）
- * 3. 查询正在运行的本项目 `cua-driver.exe` 进程清单（含 PID、命令行与启动时间）
+ * 3. 查询正在运行的本项目 `cua-driver.exe` 进程清单（含 PID、命令行与运行模式）
  * 4. 以管理员权限（UAC）启动共享常驻守护进程，突破 UIPI 限制操控高权限软件
  */
 import { execFileSync } from "node:child_process";
@@ -54,7 +54,7 @@ export function readEmergencyStopState() {
   if (!fs.existsSync(flagPath)) {
     return { active: false, flagPath, reason: null };
   }
-  let reason = "由本地控制面板触发";
+  let reason = "已启用全局急停标记";
   try {
     const raw = fs.readFileSync(flagPath, "utf8").trim();
     if (raw) {
@@ -211,7 +211,7 @@ export function launchElevatedDaemon() {
 }
 
 /**
- * 汇总驱动整体运行状态，供 CLI 与本地控制面板复用。
+ * 汇总驱动整体运行状态，供 CLI 诊断与自动化脚本复用。
  *
  * @returns {object} 聚合后的状态快照
  */
