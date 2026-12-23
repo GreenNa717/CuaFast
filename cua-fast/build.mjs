@@ -119,10 +119,14 @@ function build() {
     if (options.has("--test")) {
       cargo("test", "--locked", "--release", "-p", "cua-driver-core", "--lib", "batch_tools", "--", "--test-threads=1");
       cargo("test", "--locked", "--release", "-p", "cua-driver-core", "--lib", "foreground_lock", "--", "--test-threads=1");
+      cargo("test", "--locked", "--release", "-p", "cua-driver-core", "--lib", "safety_hooks", "--", "--test-threads=1");
       cargo("test", "--locked", "--release", "-p", "cua-driver-core", "--lib", "tool_profile", "--", "--test-threads=1");
-      cargo("test", "--locked", "--release", "-p", "cua-driver-core", "--lib", "coordinate_grid_overlay", "--", "--test-threads=1");
+      cargo("test", "--locked", "--release", "-p", "cua-driver-core", "--lib", "image_utils::tests", "--", "--test-threads=1");
+      cargo("test", "--locked", "--release", "-p", "platform-windows", "--lib", "cross_process_lock", "--", "--test-threads=1");
+      cargo("test", "--locked", "--release", "-p", "platform-windows", "--lib", "safety_guard", "--", "--test-threads=1");
+      cargo("test", "--locked", "--release", "-p", "platform-windows", "--lib", "win32::combo::tests", "--", "--test-threads=1");
       cargo("test", "--locked", "--release", "-p", "platform-windows", "--lib", "uia_breaker", "--", "--test-threads=1");
-      cargo("test", "--locked", "--release", "-p", "platform-windows", "--lib", "display_only_tests", "--", "--test-threads=1");
+      cargo("test", "--locked", "--release", "-p", "platform-windows", "--lib", "get_window_state", "--", "--test-threads=1");
     }
     publish(path.join(output, "cua-driver.exe"), true);
   } finally {

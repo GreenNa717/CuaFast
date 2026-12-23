@@ -12,7 +12,11 @@
     "call": "node bin/cua-cli.js --call",
     "setup": "node src/cli/setup-agents.js",
     "setup:status": "node src/cli/setup-agents.js --status",
-    "setup:uninstall": "node src/cli/setup-agents.js --uninstall"
+    "setup:uninstall": "node src/cli/setup-agents.js --uninstall",
+    "panel": "node src/cli/panel.js",
+    "daemon:admin": "node src/cli/elevate-daemon.js",
+    "daemon:status": "node src/cli/elevate-daemon.js --status",
+    "daemon:stop": "node src/cli/elevate-daemon.js --stop"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1"
